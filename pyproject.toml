@@ -1,0 +1,17 @@
+[project]
+name = "continual-context-learning"
+version = "0.1.0"
+description = "test-time training (TTT-E2E) and variants of its outer loop, on small character-level language models"
+requires-python = ">=3.12"
+dependencies = ["torch==2.13.0", "numpy", "wandb"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
