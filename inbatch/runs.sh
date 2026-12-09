@@ -48,3 +48,13 @@ P3_C_G8_exact_20k_s1 python -m inbatch.train --objective inbatch --G_choices 8 -
 # to add plasticity at the end?
 F_C2k_from_M0_20k_s1     python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 2000 --lr 3e-4 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/P3_M0_plain_20k_s1-12139962/model.pt --seed 1
 F_plain2k_from_M0_20k_s1 python -m inbatch.train --objective plain --G_choices 8 --steps 2000 --lr 3e-4 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/P3_M0_plain_20k_s1-12139962/model.pt --seed 1
+# 20k steps: the M1_file lead grew with training (seed 1), so: seeds 2 and 3 of the pair and of C_G8_exact, and the
+# random-grouping controls at 20k (seed 1)
+P3_M0_plain_20k_s2   python -m inbatch.train --objective plain --steps 20000 --seed 2
+P3_M0_plain_20k_s3   python -m inbatch.train --objective plain --steps 20000 --seed 3
+P3_M1_file_20k_s2    python -m inbatch.train --objective inbatch --group_by file --steps 20000 --seed 2
+P3_M1_file_20k_s3    python -m inbatch.train --objective inbatch --group_by file --steps 20000 --seed 3
+P3_C_G8_exact_20k_s2 python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 20000 --seed 2
+P3_C_G8_exact_20k_s3 python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 20000 --seed 3
+P3_M1_random_20k_s1  python -m inbatch.train --objective inbatch --group_by random --steps 20000 --seed 1
+P3_C_G8_exact_random_20k_s1 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --steps 20000 --seed 1

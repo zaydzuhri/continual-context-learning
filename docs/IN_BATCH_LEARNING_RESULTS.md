@@ -285,7 +285,29 @@ At a shared step size, η = 0.2 (k = 16):
 
 ## 20k steps
 
-*(pending: P3_M0_plain_20k_s1, P3_M1_file_20k_s1, P3_C_G8_exact_20k_s1)*
+The handoff's Phase 3 pair, M0_plain vs M1_file, at 20k steps (~1.9 epochs). Seed 1 first; seeds 2, 3 and the
+random-grouping controls are [below](#20k-steps-all-seeds).
+
+| run (seed 1) | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | trained η |
+|---|---|---|---|---|---|---|---|---|
+| M0_plain, 5k | 0.8703 | -0.0203 | -0.0309 | -0.0351 | -0.0370 | -0.473 | -0.344 | (0.1, unused) |
+| M1_file, 5k | 0.8665 | -0.0212 | -0.0315 | -0.0359 | -0.0593 | -0.494 | -0.346 | 0.29–0.41 |
+| M0_plain, 20k | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.436 | -0.372 | (0.1, unused) |
+| **M1_file, 20k** | **0.7624** | **-0.0202** | **-0.0365** | **-0.0388** | **-0.0687** | **-0.483** | **-0.414** | 0.9–1.4 |
+
+- **The lead grows with training.**
+  - From 5k to 20k steps, M0's one-step gain shrinks (−0.035 → −0.030 at n_A = 4): plain training makes the model less
+    plastic.
+  - M1_file's grows (−0.036 → −0.039), and its η grows from ≈ 0.4 to ≈ 1.
+  - At 20k, M1_file gets 1.22× M0 at n_A = 1, 1.29–1.30× at n_A = 4 and 2.2× at n_A = 16, with the same base loss
+    (0.7624 vs 0.7619).
+  - Like V1's lead over the cheap variants, the advantage of training through the update shows up only with training
+    time.
+- **The training logs show the same thing.** Validation gain of the in-group step:
+  - M0 at its fixed η = 0.1: 0.036 at step 1750, then 0.006–0.009 from step 4000 to 20k.
+  - M1_file at its learned η: 0.053 → 0.031.
+
+*(C_G8_exact at 20k, more seeds and the random controls: below when they finish.)*
 
 ## Figures
 
@@ -302,7 +324,53 @@ table above compares at a shared η instead.
 
 ## What this means
 
-*(written after the 20k runs)*
+**The handoff's bet works: training through the deployment update makes one SGD step a better learner. But not in the
+configuration and at the length specified for Phase 1.**
+
+1. **One plain SGD step on the top MLPs is already a real learner.**
+   - M0, at a tuned η, takes about 4% off the loss on the rest of a file after seeing 4 windows of it, and 28–38% off
+     the characters of rare identifiers it saw. Unrelated text pays 0.002–0.008.
+   - This is dynamic evaluation in its simplest form ([Krause et al. 2018](https://arxiv.org/abs/1709.07432)). Any
+     in-batch gain has to be measured against it at a tuned η, which is why the matched-damage frontier matters.
+2. **At 5k steps, the handoff's mixture of group sizes learns little more than η.**
+   - Its trained η lands where M0's tuned η is. The frontier moves by 0–12% (n_A ≤ 4).
+   - The training signal is diluted: a quarter of the steps (G = 1) carry none, and one η serves updates 1 to 7 windows
+     big.
+   - With every step on 8-window groups, plus exact meta-gradients (the gradient through the values D as well), the
+     frontier moves 1.26–1.53× at 5k steps.
+3. **The gain needs related groups.** The same objective on groups of unrelated windows is no better than plain
+   training, and it shrinks its η. What the model learns is specific to "a step on part of a file helps the rest of it",
+   not a generic robustness to steps.
+4. **The gain grows with training.** Plain training makes the model less plastic over time: one step at a fixed η gains
+   5× less at 20k steps than at 2k, and the tuned frontier shrinks. In-batch training holds plasticity up while reaching
+   the same base loss. At 20k steps (seed 1) the handoff's own M1_file is 1.2–1.3× M0 at n_A ≤ 4 and 2.2× at n_A = 16.
+   The pattern matches V1's growing lead in the TTT-E2E work: training through the update is a slow signal.
+5. **How it works, as far as the diagnostics show.**
+   - Gradients of different files are orthogonal for every model, so there is no shared "always good" direction being
+     exploited.
+   - At 5k, the best config also aligns the gradients of windows of the same file 10% more and scales them up.
+   - At 20k, M1_file has the same alignment and damage per step as M0. Its gain on the file keeps growing with η where
+     M0's turns over: it learned not to overshoot on related text.
+6. **The costs.**
+   - About 4× compute per step. At equal compute, plain training gives a much better model (0.762 vs 0.881), still
+     better after the update.
+   - A short in-batch phase at the end of plain training doesn't buy the plasticity (+3–12%).
+   - Damage to unrelated text accumulates linearly over sequential steps (k = 16: +0.009 to +0.013 at η = 0.2), because
+     training never rehearses more than one step (hole 2).
+   - Package transfer is tiny (about 10% of the same-file gain) for every model.
+
+**What I'd do next:**
+- Seeds of the 20k runs (running).
+- Train with the deployment's sequence of steps, e.g. 2–4 chained group steps, so composition is rehearsed.
+- A model large enough that the step is not competing with in-context attention over the same 256 characters.
+- Check whether the benefit survives the RMS-normalized deployment rule that makes dynamic evaluation strong
+  (Krause et al.), rather than plain SGD.
+
+Related work: Fast Weight Layers ([Clark et al. 2022](https://arxiv.org/abs/2212.02475)) train an LM through
+gradient-like updates expressed as linear attention. That is the same idea of shaping the model for its own update, with
+the update inside the forward pass. CaMeLS ([Hu et al. 2023](https://arxiv.org/abs/2305.15076)) meta-learns per-token
+weights for online fine-tuning on new documents, motivated by the low uptake of plain fine-tuning. It changes the loss
+of the update, where this work changes the model.
 
 ## Decision log (what the handoff didn't specify)
 
