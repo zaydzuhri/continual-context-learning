@@ -58,3 +58,14 @@ P3_C_G8_exact_20k_s2 python -m inbatch.train --objective inbatch --G_choices 8 -
 P3_C_G8_exact_20k_s3 python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 20000 --seed 3
 P3_M1_random_20k_s1  python -m inbatch.train --objective inbatch --group_by random --steps 20000 --seed 1
 P3_C_G8_exact_random_20k_s1 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --steps 20000 --seed 1
+# last round: fixed G = 8 without exact gradients at 20k (which part of C matters with training), seeds 2-3 of the 20k
+# random controls, and a 40k pair (does the lead keep growing?)
+P3_A_fixedG8_20k_s1  python -m inbatch.train --objective inbatch --G_choices 8 --steps 20000 --seed 1
+P3_A_fixedG8_20k_s2  python -m inbatch.train --objective inbatch --G_choices 8 --steps 20000 --seed 2
+P3_A_fixedG8_20k_s3  python -m inbatch.train --objective inbatch --G_choices 8 --steps 20000 --seed 3
+P3_M1_random_20k_s2  python -m inbatch.train --objective inbatch --group_by random --steps 20000 --seed 2
+P3_M1_random_20k_s3  python -m inbatch.train --objective inbatch --group_by random --steps 20000 --seed 3
+P3_C_G8_exact_random_20k_s2 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --steps 20000 --seed 2
+P3_C_G8_exact_random_20k_s3 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --steps 20000 --seed 3
+P4_M0_plain_40k_s1   python -m inbatch.train --objective plain --steps 40000 --seed 1
+P4_M1_file_40k_s1    python -m inbatch.train --objective inbatch --group_by file --steps 40000 --seed 1

@@ -35,7 +35,7 @@ def sel_score(ev, split, lab, key):
     return sum(v) / len(v)
 
 
-def select(runs):
+def select(runs, baseline='M0_plain'):
     budgets = {}
     for name, r in runs.items():
         ev = r['eval']
@@ -43,7 +43,7 @@ def select(runs):
             labs = [l for l in ev['tune'] if l.startswith('abs')]
             best = min(labs, key=lambda l: sel_score(ev, 'tune', l, 'same'))
             r['chosen'] = r['free'] = best
-            if r['config'] == 'M0_plain' or r['seed'] not in budgets: # (the budget comes from M0_plain, not M0_plain_long)
+            if r['config'] == baseline or r['seed'] not in budgets: # (the budget comes from the baseline config, e.g. not M0_plain_long)
                 budgets[r['seed']] = sel_score(ev, 'tune', best, 'unrel')
     mean_budget = statistics.mean(budgets.values()) if budgets else float('inf')
     for name, r in runs.items():
@@ -172,9 +172,10 @@ if __name__ == '__main__':
     p.add_argument('--runs_dir', default=os.path.join(SCRATCH, 'continual-context-learning', 'inbatch_runs'))
     p.add_argument('--configs', nargs='*', default=None)
     p.add_argument('--eval', default='eval.json')
+    p.add_argument('--baseline', default='M0_plain', help='the plain config whose delta_unrel is the damage budget')
     a = p.parse_args()
     runs = load(a.runs_dir, a.eval)
-    budgets = select(runs)
+    budgets = select(runs, a.baseline)
     configs = a.configs or sorted({r['config'] for r in runs.values()})
     print('damage budgets (M0 delta_unrel at its chosen eta, tune):', {k: round(v, 4) for k, v in budgets.items()})
     for name, r in sorted(runs.items()):

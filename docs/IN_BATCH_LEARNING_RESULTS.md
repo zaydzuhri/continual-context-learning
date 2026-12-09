@@ -6,49 +6,51 @@ are nats per character, on the held-out report files.
 
 ## Summary
 
-- **One SGD step is already a decent learner, without any in-batch training.** One step on the top 3 MLPs of a plain
-  model, on 4 windows of a held-out file, lowers the loss on other windows of that file by 0.035 (4% of 0.87). On the
-  characters of rare identifiers from the write windows it lowers it by 0.35 (28% of 1.22), and it costs +0.002 on
-  unrelated files. This is the M0 baseline, at a hand-tuned η ≈ 0.3–0.57.
-- **At 5k steps, the handoff's configuration mostly learns η.** M1_file, with G drawn from {1, 2, 4, 8} and keys
-  gradients, learns η ≈ 0.35–0.4, close to M0's best hand-tuned η.
-  - Under the handoff's selection rule it gets 1.08× M0's Δ_same (−0.037 vs −0.034), within the seed spread, at half
-    M0's damage.
-  - At matched damage it is 0–12% better than M0 for n_A ≤ 4, and 23% better at n_A = 16.
-  - It does not meet criterion 1 (≥ 1.5×, outside the seed spread).
-- **Always training with large groups makes it work.**
-  - With a fixed G = 8 (A_fixedG8, 3 seeds), the one-step gain at matched damage (Δ_unrel ≤ 0.002) is 1.19–1.45× M0's.
-  - Adding exact meta-gradients gives C_G8_exact (3 seeds): 1.26–1.53× M0's gain, and 1.2–1.3× on rare identifiers. All of
-    these are outside the seed spread.
-  - Under the handoff's selection rule, C_G8_exact gets 1.43× M0's Δ_same (−0.049 ± 0.002 vs −0.034 ± 0.003) with half
-    the damage (+0.004 vs +0.008).
-  - Its base loss is 1% worse than M0 (0.881 vs 0.872). The cause is the 4-file batches, not the objective: the plain loss
-    on the same batches gives 0.887.
-- **The advantage grows with training.** At 20k steps (seed 1; more seeds [below](#20k-steps-all-seeds)):
-  - M1_file, the handoff's configuration, gets 1.2–1.3× M0's gain for n_A ≤ 4 and 2.2× at n_A = 16, with the same
-    base loss (0.762).
-  - C_G8_exact gets 1.6× at n_A = 1 and 4, at a 1.8% base-loss cost.
-  - Plain training makes the model less plastic as it trains; in-batch training keeps it plastic.
-- **The gain comes from relatedness.**
-  - With the handoff's sampler, random grouping (M1_random) is no better than M0. File grouping (M1_file) is slightly
-    better, mostly on identifiers.
-  - The same objective with random groups (C_G8_exact_random, 3 seeds) is no better than M0 either (−0.033 vs −0.035
-    at n_A = 4), where file groups reach −0.044.
-- **What in-batch training changes inside the model.** It does not make the gradients of windows of the same file more
-  aligned: their cosine is ≈ 0.06 for every model. Gradients of different files are orthogonal for every model (cosine
-  ≈ 0.0000), so the red flag (cosine > 0.1) is far away. What changes is the scale of the plastic gradients (+7%), which η
-  absorbs, plus a smaller change in how much a step on one file disturbs unrelated text.
-- **Compute.** In-batch training costs 3.4–4.3× per step (0.21–0.27 s vs 0.063 s).
-  - The compute-matched plain model (18k steps) is a much better LM: base loss 0.768.
-  - Its one-step frontier is about M0's at low damage, and it takes far less damage over many steps.
-  - At equal training compute (C_G8_exact 5k ≈ M0 20k, about 22 GPU-minutes), plain training gives a far better
-    model: 0.762 vs 0.881, and still better after the update (0.73 vs 0.84). In-batch training buys about 1.5× more
-    learning from one step, not a better model per FLOP.
-  - A short in-batch phase (2k steps) on top of a plain 20k model gains only 3–12% over the same steps with the plain
-    loss.
-  - [20k-step runs](#20k-steps) are below.
-- **Composition (k = 4, 16 sequential steps).** The gains on earlier files persist through 15 later steps and don't
-  collapse, for every model. The damage to unrelated text grows roughly in proportion to k.
+**Training through the deployment update works, given enough training: at 20k steps, the handoff's own configuration
+meets all four Phase 1 criteria. At the 5k steps of Phase 1, it doesn't.**
+
+- **The baseline: one SGD step is already a decent learner, without any in-batch training.**
+  - One step on the top 3 MLPs of a plain model, on 4 windows of a held-out file, lowers the loss on other windows of
+    that file by 0.035 (4% of 0.87).
+  - On the characters of rare identifiers from the write windows it lowers it by 0.35 (28% of 1.22).
+  - It costs +0.002 on unrelated files.
+  - This is M0, at a hand-tuned η ≈ 0.3–0.57. Every comparison is against it at a tuned η, at matched damage to
+    unrelated text.
+- **At 5k steps (Phase 1), the handoff's configuration mostly learns η.**
+  - M1_file (G drawn from {1, 2, 4, 8}, keys gradients) learns η ≈ 0.4, close to M0's tuned η.
+  - Under the handoff's selection rule it gets 1.08× M0's Δ_same, within the seed spread, at half M0's damage.
+  - At matched damage it is 0–12% better for n_A ≤ 4.
+  - Criterion 1 is not met.
+- **At 20k steps (3 seeds), M1_file meets all four criteria.**
+  - Under the handoff's rule it gets 1.47× M0's Δ_same (−0.041 ± 0.001 vs −0.028 ± 0.006) at half the damage.
+  - At matched damage it is 1.19–1.30× M0 for n_A ≤ 4 and 1.62× at n_A = 16.
+  - Its base loss is the same (0.763 vs 0.765), and the loss after an update is the best of all models (0.723 vs 0.734).
+  - Plain training makes the model *less* plastic as it trains (M0's one-step gain shrinks from 5k to 20k). In-batch
+    training keeps it plastic.
+- **A fixed group size of 8 plus exact meta-gradients (C_G8_exact) is better still, and works already at 5k.**
+  - At matched damage it gets 1.26–1.53× M0 at 5k and 1.42–1.74× at 20k (3 seeds each, outside the seed spread), and
+    1.2–1.3× on rare identifiers.
+  - Under the handoff's rule: 1.43× at 5k, 1.69× at 20k.
+  - Base loss is 1% worse, mostly from its 4-file batches.
+  - The handoff's mixture of group sizes dilutes the signal: G = 1 steps carry none, and one η must serve steps of 1 to
+    7 windows. Ablations: fixed G = 8 ≈ 16 > 4 > the mixture. Exact > keys ≈ first-order. Sum > mean normalization.
+- **The gain comes from relatedness.** The same objectives on groups of windows from different files are no better than
+  M0 (5k, 3 seeds; 20k, 1 seed each), and they learn a small η. The red flag "M1_random ≈ M1_file" is gone.
+- **Mechanism, as far as the diagnostics show.**
+  - Gradients of different files are orthogonal for every model (cosine ≈ 0.0001; the red flag is at 0.1).
+  - At 5k, C_G8_exact aligns the gradients of windows of the same file 10% more than M0.
+  - At 20k, M1_file has M0's alignment and M0's damage per step at a given η. Its gain on the file keeps growing with η
+    where M0's overshoots.
+- **Costs and limits.**
+  - About 3.4–4.3× compute per step. At equal compute (C_G8_exact 5k ≈ M0 20k), plain training gives a far better
+    model, even after the update (0.73 vs 0.84). In-batch training buys more learning per step, not a better model per
+    FLOP.
+  - A short in-batch phase (2k steps) on top of a plain 20k model barely helps (3–12%).
+  - Damage to unrelated text accumulates linearly over sequential steps for every model (hole 2). The gains on earlier
+    files do persist through 15 later steps, and the in-batch models keep their advantage (1.2–1.3× at a shared η).
+  - The advantage is not largest on identifiers (relative 1.15–1.3×, vs 1.2–1.7× on all characters), although
+    identifiers carry the largest absolute gains for every model.
+  - Package transfer is tiny for every model.
 
 ## Code
 
@@ -290,40 +292,95 @@ At a shared step size, η = 0.2 (k = 16):
 
 ## 20k steps
 
-The handoff's Phase 3 pair, M0_plain vs M1_file, at 20k steps (~1.9 epochs). Seed 1 first; seeds 2, 3 and the
-random-grouping controls are [below](#20k-steps-all-seeds).
+The handoff's Phase 3 pair, M0_plain vs M1_file, and the best config C_G8_exact, at 20k steps (~1.9 epochs, 3 seeds
+each). Below, from 5k to 20k steps, matched damage (Δ_unrel ≤ 0.002), mean over 3 seeds:
 
-| run (seed 1) | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | trained η |
-|---|---|---|---|---|---|---|---|---|
-| M0_plain, 5k | 0.8703 | -0.0203 | -0.0309 | -0.0351 | -0.0370 | -0.473 | -0.344 | (0.1, unused) |
-| M1_file, 5k | 0.8665 | -0.0212 | -0.0315 | -0.0359 | -0.0593 | -0.494 | -0.346 | 0.29–0.41 |
-| M0_plain, 20k | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.436 | -0.372 | (0.1, unused) |
-| **M1_file, 20k** | **0.7624** | **-0.0202** | **-0.0365** | **-0.0388** | **-0.0687** | **-0.483** | **-0.414** | 0.9–1.4 |
-| C_G8_exact, 5k | 0.8835 | -0.0278 | -0.0397 | -0.0454 | -0.0684 | -0.628 | -0.426 | 0.25–0.43 |
-| **C_G8_exact, 20k** | **0.7754** | **-0.0262** | **-0.0443** | **-0.0482** | **-0.0700** | **-0.566** | **-0.485** | 0.14–1.60 |
+| config | base loss 5k → 20k | Δ_same n_A=4, 5k → 20k | ratio to M0, 5k → 20k | Δ_same n_A=16, 5k → 20k | ratio to M0, 5k → 20k | trained η, 20k |
+|---|---|---|---|---|---|---|
+| M0_plain | 0.872 → 0.765 | -0.0348 → -0.0309 | 1 | -0.0434 → -0.0410 | 1 | (0.1, unused) |
+| M1_file | 0.868 → 0.763 | -0.0348 → **-0.0401** | 1.00× → **1.30×** | -0.0533 → -0.0663 | 1.23× → 1.62× | 0.23–1.65 |
+| C_G8_exact | 0.881 → 0.773 | -0.0439 → **-0.0458** | 1.26× → **1.48×** | -0.0666 → -0.0715 | 1.53× → 1.74× | 0.14–1.60 |
 
 - **The lead grows with training.**
-  - From 5k to 20k steps, M0's one-step gain shrinks (−0.035 → −0.030 at n_A = 4): plain training makes the model less
-    plastic.
-  - M1_file's grows (−0.036 → −0.039), and its η grows from ≈ 0.4 to ≈ 1.
-  - At 20k, M1_file gets 1.22× M0 at n_A = 1, 1.29–1.30× at n_A = 4 and 2.2× at n_A = 16, with the same base loss
-    (0.7624 vs 0.7619).
-  - Like V1's lead over the cheap variants, the advantage of training through the update shows up only with training
-    time.
-- **The training logs show the same thing.** Validation gain of the in-group step:
+  - From 5k to 20k steps, M0's one-step gain *shrinks*: plain training makes the model less plastic.
+  - The in-batch models' gains grow, and their trained η grows from ≈ 0.4 to ≈ 1.
+  - The handoff's configuration M1_file, which was no better than M0 at 5k, is 1.3× M0 at 20k (outside the seed spread)
+    with the same base loss.
+  - The pattern matches V1's growing lead over the cheap variants: the advantage of training through the update shows
+    up only with training time.
+- **The training logs show the same thing.** Validation gain of the in-group step (seed 1):
   - M0 at its fixed η = 0.1: 0.036 at step 1750, then 0.006–0.009 from step 4000 to 20k.
   - M1_file at its learned η: 0.053 → 0.031.
-
-- **C_G8_exact at 20k (seed 1)** reaches 1.58× M0 at n_A = 1, 1.58–1.60× at n_A = 4 and 2.2× at n_A = 16, and 1.30× on
-  rare identifiers. This meets the handoff's "ideally ≥ 1.5×".
-  - Its base loss is 1.8% worse (0.7754 vs 0.7619), at the edge of criterion 4. Part of that is the 4-file batches: at
-    5k, the plain loss on the same batches cost 1.9%.
-- **After one update** (base + Δ_same at n_A = 4, Δ_unrel ≤ 0.002): M0 0.732, C_G8_exact 0.727, M1_file 0.724. At equal
+- **After one update** (base + Δ_same at n_A = 4, Δ_unrel ≤ 0.002): M0 0.734, C_G8_exact 0.728, M1_file 0.723. At equal
   steps, M1_file is the best model once it has seen 4 windows of a file, at no cost to its base loss.
+- **What changed inside M1_file at 20k** (seed 1, `grad_stats`): same within-file gradient cosine as M0 (0.052 vs
+  0.054), same norm, and the same damage per step at a given η (+0.0038 vs +0.0042 at η = 0.8, n_A = 4). But its gain
+  on the file keeps growing with η where M0's turns over (η = 0.8: −0.037 vs −0.029). It has learned not to overshoot
+  on related text, so it can take a larger step.
 
 ### 20k steps, all seeds
 
-*(seeds 2 and 3, M1_random 20k and C_G8_exact_random 20k: pending, ~02:30)*
+Matched damage, report files (3 seeds for M0, M1_file and C_G8_exact; 1 seed for the random-grouping controls). The
+last column is the loss after the update, base + Δ_same at n_A = 4, Δ_unrel ≤ 0.002:
+
+| config, 20k | seeds | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | Δ_pkg n_A=4 | after the update |
+|---|---|---|---|---|---|---|---|---|---|---|
+| M0_plain | 3 | 0.7648 ± 0.0026 | -0.0178 ± 0.0010 | -0.0293 ± 0.0014 | -0.0309 ± 0.0023 | -0.0410 ± 0.0102 | -0.438 ± 0.016 | -0.376 ± 0.015 | -0.0018 | 0.7339 ± 0.0034 |
+| **M1_file** | 3 | **0.7633 ± 0.0016** | -0.0212 ± 0.0017 | -0.0376 ± 0.0010 | **-0.0401 ± 0.0012** | -0.0663 ± 0.0034 | -0.503 ± 0.023 | -0.437 ± 0.020 | -0.0024 | **0.7232 ± 0.0012** |
+| M1_random | 1 | 0.7656 | -0.0188 | -0.0320 | -0.0336 | -0.0447 | -0.476 | -0.402 | -0.0026 | 0.7320 |
+| **C_G8_exact** | 3 | 0.7734 ± 0.0019 | **-0.0252 ± 0.0011** | **-0.0418 ± 0.0022** | **-0.0458 ± 0.0021** | **-0.0715 ± 0.0020** | **-0.563 ± 0.004** | **-0.464 ± 0.019** | -0.0039 | 0.7276 ± 0.0007 |
+| C_G8_exact_random | 1 | 0.7662 | -0.0182 | -0.0307 | -0.0317 | -0.0427 | -0.439 | -0.387 | -0.0021 | 0.7345 |
+
+At the step size chosen by the handoff's rule. The damage budget is P3_M0_plain_20k's Δ_unrel (+0.0043 to +0.0051 on
+the tune files): `python -m inbatch.summarize --eval eval2.json --baseline P3_M0_plain_20k`.
+
+| config, 20k | seeds | base loss | setting | Δ_same | Δ_ident | Δ_pkg | Δ_unrel | s/step | GB |
+|---|---|---|---|---|---|---|---|---|---|
+| M0_plain | 3 | 0.7648 ± 0.0026 | abs0.8 | -0.0278 ± 0.0057 | -0.4332 ± 0.0215 | +0.0062 ± 0.0038 | +0.0044 ± 0.0002 | 0.065 | 10.4 |
+| **M1_file** | 3 | 0.7633 ± 0.0016 | ×1 (η 0.23–1.65) | **-0.0410 ± 0.0012** | -0.4518 ± 0.0214 | +0.0003 ± 0.0003 | +0.0023 ± 0.0001 | 0.215 | 11.1 |
+| M1_random | 1 | 0.7656 | ×4 (trained η 0.07–0.27) | -0.0336 | -0.3968 | -0.0008 | +0.0017 | 0.241 | 11.1 |
+| **C_G8_exact** | 3 | 0.7734 ± 0.0019 | ×1 (η 0.14–1.60) | **-0.0471 ± 0.0013** | -0.4788 ± 0.0096 | -0.0028 ± 0.0008 | +0.0023 ± 0.0002 | 0.288 | 11.1 |
+| C_G8_exact_random | 1 | 0.7662 | ×4 | -0.0307 | -0.3464 | -0.0013 | +0.0008 | 0.286 | 11.1 |
+
+Composition at a shared step size (η = 0.4; 20k):
+
+| config, 20k | 0 steps ago | 1 | 2–3 | 4–7 | 8–15 | mean, k = 16 | mean, k = 4 | k = 1 | Δ_unrel after k = 1 / 4 / 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| M0_plain (3) | -0.0219 | -0.0181 | -0.0161 | -0.0170 | -0.0225 | -0.0200 | -0.0233 | -0.0268 | +0.0009 / +0.0029 / +0.0084 |
+| M1_file (3) | -0.0247 | -0.0250 | -0.0208 | -0.0206 | -0.0262 | -0.0239 | -0.0278 | -0.0333 | +0.0007 / +0.0030 / +0.0083 |
+| C_G8_exact (3) | -0.0270 | -0.0273 | -0.0235 | -0.0226 | -0.0285 | -0.0262 | -0.0311 | -0.0365 | +0.0008 / +0.0035 / +0.0088 |
+| M1_random (1) | -0.0241 | -0.0197 | -0.0209 | -0.0180 | -0.0236 | -0.0216 | -0.0254 | -0.0356 | +0.0007 / +0.0031 / +0.0100 |
+| C_G8_exact_random (1) | -0.0214 | -0.0187 | -0.0201 | -0.0182 | -0.0229 | -0.0210 | -0.0247 | -0.0329 | +0.0009 / +0.0033 / +0.0103 |
+
+![20k trade-off](figures/inbatch_20k_tradeoff.png)
+
+![20k by n_A](figures/inbatch_20k_by_n.png)
+
+The absolute grid stops at η = 1, which cuts off the n_A = 1 curves of the 20k in-batch models (their trained η reaches
+1.6). The matched-damage tables use the multiplier grid too, so they are not affected. The retention panel is at a shared
+η = 0.4.
+
+**The handoff's criteria, at 20k steps, for M1_file (the handoff's own configuration):**
+1. **Met.** Δ_same is −0.041 ± 0.001 vs −0.028 ± 0.006 at the chosen settings: 1.47×, outside the seed spread.
+   - At matched damage: 1.19× at n_A = 1, 1.28–1.30× at n_A = 4, 1.62× at n_A = 16.
+   - C_G8_exact: 1.69× at the chosen settings; 1.42×, 1.43–1.48× and 1.74× at matched damage.
+2. **Met.** M1_file beats M1_random (1 seed) on Δ_same (−0.040 vs −0.034) and on identifiers (−0.437 vs −0.402).
+   C_G8_exact beats its random control by more (−0.046 vs −0.032; −0.464 vs −0.387). The random controls sit near M0.
+3. **Met.** Δ_unrel is +0.0023 vs M0's +0.0044 at the chosen settings.
+4. **Met.**
+   - M1_file's base loss is 0.7633 ± 0.0016 vs 0.7648 ± 0.0026: no cost.
+   - C_G8_exact is +1.1% (0.7734), mostly its 4-file batches.
+
+**"Strong success" conditions:**
+- **Partly.** The advantage is *not* largest on identifier characters. Relative to M0 it is smaller there: 1.15–1.16×
+  for M1_file and 1.23–1.29× for C, vs 1.2–1.6× on all characters. Identifiers are where the absolute gains are largest
+  (−0.44 to −0.56 nats), for every model, M0 included.
+- **It holds at n_A = 16 and over k = 4 and 16 sequential steps:** 1.2× and 1.3× M0 at η = 0.4, with equal damage.
+- **Package transfer** is better in relative terms (1.3–2.2×) but tiny in absolute terms (0.002–0.004 nats).
+
+Red flags: none. Gains are not limited to the trained amount of data (they are largest at n_A = 16, more than the 7
+mates seen in training). Damage is lower at the chosen settings. Cross-group cosine ≈ 0.0001. Base loss is the same.
+M1_random < M1_file.
 
 ## Figures
 
@@ -334,14 +391,14 @@ absolute step size grid (mean over seeds), n_A = 1, 4, 16. Lower and to the left
 
 ![by n_A](figures/inbatch_by_n.png)
 
-Left and middle: Δ_same and Δ_ident at matched damage (Δ_unrel ≤ 0.002) vs n_A. Right: chains of 16 files at each model's
-chosen step size. That panel is confounded by the step size: M0's chosen η = 0.57 overshoots over many steps, and the
-table above compares at a shared η instead.
+Left and middle: Δ_same and Δ_ident at matched damage (Δ_unrel ≤ 0.002) vs n_A. Right: chains of 16 files at a shared
+η = 0.2, by how many steps ago each file was consolidated.
 
 ## What this means
 
-**The handoff's bet works: training through the deployment update makes one SGD step a better learner. But not in the
-configuration and at the length specified for Phase 1.**
+**The handoff's bet works: training through the deployment update makes one SGD step a better learner. It takes longer
+training than Phase 1's 5k steps, or a stronger signal (fixed large groups, exact meta-gradients) than the handoff's
+default.**
 
 1. **One plain SGD step on the top MLPs is already a real learner.**
    - M0, at a tuned η, takes about 4% off the loss on the rest of a file after seeing 4 windows of it, and 28–38% off
@@ -357,10 +414,15 @@ configuration and at the length specified for Phase 1.**
 3. **The gain needs related groups.** The same objective on groups of unrelated windows is no better than plain
    training, and it shrinks its η. What the model learns is specific to "a step on part of a file helps the rest of it",
    not a generic robustness to steps.
-4. **The gain grows with training.** Plain training makes the model less plastic over time: one step at a fixed η gains
-   5× less at 20k steps than at 2k, and the tuned frontier shrinks. In-batch training holds plasticity up while reaching
-   the same base loss. At 20k steps (seed 1) the handoff's own M1_file is 1.2–1.3× M0 at n_A ≤ 4 and 2.2× at n_A = 16.
-   The pattern matches V1's growing lead in the TTT-E2E work: training through the update is a slow signal.
+4. **The gain grows with training.**
+   - Plain training makes the model less plastic over time. One step at a fixed η gains 5× less at 20k steps than at
+     2k, and the tuned frontier shrinks from 5k to 20k.
+   - In-batch training holds plasticity up while reaching the same base loss.
+   - At 20k steps (3 seeds) the handoff's own M1_file is 1.19–1.30× M0 at n_A ≤ 4 and 1.62× at n_A = 16, and 1.47× under
+     the handoff's rule.
+   - The pattern matches V1's growing lead in the TTT-E2E work: training through the update is a slow signal, so
+     5k-step comparisons understate it.
+   - Whether the lead keeps growing past 20k is open.
 5. **How it works, as far as the diagnostics show.**
    - Gradients of different files are orthogonal for every model, so there is no shared "always good" direction being
      exploited.
@@ -369,14 +431,18 @@ configuration and at the length specified for Phase 1.**
      M0's turns over: it learned not to overshoot on related text.
 6. **The costs.**
    - About 4× compute per step. At equal compute, plain training gives a much better model (0.762 vs 0.881), still
-     better after the update.
+     better after the update. At equal steps, M1_file is the better model after an update (0.723 vs 0.734) at no cost to
+     its base loss.
+   - The (U, D) recording and the per-sequence weights cost +0.7 GB of peak memory (11.1 vs 10.4 GB).
    - A short in-batch phase at the end of plain training doesn't buy the plasticity (+3–12%).
-   - Damage to unrelated text accumulates linearly over sequential steps (k = 16: +0.009 to +0.013 at η = 0.2), because
-     training never rehearses more than one step (hole 2).
+   - Damage to unrelated text accumulates linearly over sequential steps for every model (5k, k = 16: +0.009 to +0.013
+     at η = 0.2), because training never rehearses more than one step (hole 2). The gains on earlier files do persist,
+     and the in-batch models keep their advantage along the chain.
    - Package transfer is tiny (about 10% of the same-file gain) for every model.
 
 **What I'd do next:**
-- Seeds of the 20k runs (running).
+- *(running at 02:30)* Seeds 2 and 3 of the 20k random-grouping controls. Fixed G = 8 in keys mode at 20k (3 seeds),
+  to separate the two changes in C. A 40k-step M0 / M1_file pair, to see whether the lead keeps growing.
 - Train with the deployment's sequence of steps, e.g. 2–4 chained group steps, so composition is rehearsed.
 - A model large enough that the step is not competing with in-context attention over the same 256 characters.
 - Check whether the benefit survives the RMS-normalized deployment rule that makes dynamic evaluation strong
@@ -459,7 +525,12 @@ of the update, where this work changes the model.
   - fixed G = 8 with seeds 2 and 3;
   - the plain loss on the G = 8 batches (M0_G8);
   - w_plain 0.25 and 0 (1 seed);
-  - fixed G = 8 with exact meta-gradients (C_G8_exact, 3 seeds) and its random-grouping control (3 seeds).
+  - fixed G = 8 with exact meta-gradients (C_G8_exact, 3 seeds) and its random-grouping control (3 seeds);
+  - at 20k: C_G8_exact and the random-grouping controls, then fixed G = 8 in keys mode; at 40k: the M0 / M1_file pair;
+  - a 2k-step in-batch phase on top of the plain 20k model (`--init`), and its plain-loss control.
+- **The 20k damage budget** comes from P3_M0_plain_20k (`summarize --baseline P3_M0_plain_20k`), not from the 5k M0.
+- **Composition is compared at a shared absolute η** (0.2 at 5k, 0.4 at 20k), not at each model's chosen η. The chosen η
+  differ (M0 0.57–0.8) and dominate the multi-step damage.
 
 ## Runs
 

@@ -4,7 +4,8 @@
 # 1. <prefix>_tradeoff.png: delta_same and delta_ident vs delta_unrel along the absolute step size grid (the same etas for
 #    every model), n_A = 1, 4, 16 (mean over seeds)
 # 2. <prefix>_by_n.png: delta_same and delta_ident vs n_A at matched damage (delta_unrel <= 0.002, interpolated, as in
-#    summarize.frontier), and retention: delta_same of each file of a chain of 16 by steps ago, at the chosen step size
+#    summarize.frontier), and retention: delta_same of each file of a chain of 16 by steps ago, at one shared absolute
+#    step size (--retention_setting)
 import os
 import argparse
 import statistics
@@ -60,19 +61,19 @@ def matched(ax, runs, configs, key):
     ax.axhline(0, color='gray', lw=0.5)
 
 
-def retention(ax, runs, configs, k='16'):
+def retention(ax, runs, configs, setting, k='16'):
     for c in configs:
-        rs = [r for r in runs.values() if r['config'] == c and r['chosen'] and k in r['eval']['composition'][r['chosen']]]
+        rs = [r for r in runs.values() if r['config'] == c and k in r['eval']['composition'][setting]]
         if not rs:
             continue
-        per = [r['eval']['composition'][r['chosen']][k]['same_by_steps_ago'] for r in rs]
+        per = [r['eval']['composition'][setting][k]['same_by_steps_ago'] for r in rs]
         # bins of steps ago (16 chains per position is noisy: the files differ)
         bins = [b for b in ((0, 1), (1, 2), (2, 4), (4, 8), (8, 16)) if b[0] < len(per[0])]
         m, s = zip(*[mean_std([statistics.mean(p[lo:hi]) for p in per]) for lo, hi in bins])
         ax.errorbar(range(len(bins)), m, yerr=s, marker='o', capsize=3, label=c)
         ax.set_xticks(range(len(bins)), [f'{lo}' if hi == lo + 1 else f'{lo}-{hi - 1}' for lo, hi in bins])
     ax.set_xlabel(f'steps ago (chains of {k} files, 4 write windows each)')
-    ax.set_ylabel('Δ_same, chosen step size')
+    ax.set_ylabel(f'Δ_same, η = {setting[3:]}')
     ax.axhline(0, color='gray', lw=0.5)
 
 
@@ -83,6 +84,7 @@ if __name__ == '__main__':
     p.add_argument('--eval', default='eval.json')
     p.add_argument('--out', default='docs/figures')
     p.add_argument('--prefix', default='inbatch')
+    p.add_argument('--retention_setting', default='abs0.2')
     a = p.parse_args()
     runs = load(a.runs_dir, a.eval)
     select(runs)
@@ -100,7 +102,7 @@ if __name__ == '__main__':
     fig, axs = plt.subplots(1, 3, figsize=(15, 4.2))
     matched(axs[0], runs, configs, 'same')
     matched(axs[1], runs, configs, 'ident')
-    retention(axs[2], runs, configs)
+    retention(axs[2], runs, configs, a.retention_setting)
     axs[0].legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(os.path.join(a.out, f'{a.prefix}_by_n.png'), dpi=110)
