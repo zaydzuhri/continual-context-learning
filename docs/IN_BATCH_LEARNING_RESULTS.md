@@ -10,8 +10,8 @@ are nats per character, on the held-out report files.
   model, on 4 windows of a held-out file, lowers the loss on other windows of that file by 0.035 (4% of 0.87). On the
   characters of rare identifiers from the write windows it lowers it by 0.35 (28% of 1.22), and it costs +0.002 on
   unrelated files. This is the M0 baseline, at a hand-tuned η ≈ 0.3–0.57.
-- **The handoff's configuration mostly learns η.** M1_file, with G drawn from {1, 2, 4, 8} and keys gradients, learns
-  η ≈ 0.35–0.4, close to M0's best hand-tuned η.
+- **At 5k steps, the handoff's configuration mostly learns η.** M1_file, with G drawn from {1, 2, 4, 8} and keys
+  gradients, learns η ≈ 0.35–0.4, close to M0's best hand-tuned η.
   - Under the handoff's selection rule it gets 1.08× M0's Δ_same (−0.037 vs −0.034), within the seed spread, at half
     M0's damage.
   - At matched damage it is 0–12% better than M0 for n_A ≤ 4, and 23% better at n_A = 16.
@@ -24,6 +24,11 @@ are nats per character, on the held-out report files.
     the damage (+0.004 vs +0.008).
   - Its base loss is 1% worse than M0 (0.881 vs 0.872). The cause is the 4-file batches, not the objective: the plain loss
     on the same batches gives 0.887.
+- **The advantage grows with training.** At 20k steps (seed 1; more seeds [below](#20k-steps-all-seeds)):
+  - M1_file, the handoff's configuration, gets 1.2–1.3× M0's gain for n_A ≤ 4 and 2.2× at n_A = 16, with the same
+    base loss (0.762).
+  - C_G8_exact gets 1.6× at n_A = 1 and 4, at a 1.8% base-loss cost.
+  - Plain training makes the model less plastic as it trains; in-batch training keeps it plastic.
 - **The gain comes from relatedness.**
   - With the handoff's sampler, random grouping (M1_random) is no better than M0. File grouping (M1_file) is slightly
     better, mostly on identifiers.
@@ -294,6 +299,8 @@ random-grouping controls are [below](#20k-steps-all-seeds).
 | M1_file, 5k | 0.8665 | -0.0212 | -0.0315 | -0.0359 | -0.0593 | -0.494 | -0.346 | 0.29–0.41 |
 | M0_plain, 20k | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.436 | -0.372 | (0.1, unused) |
 | **M1_file, 20k** | **0.7624** | **-0.0202** | **-0.0365** | **-0.0388** | **-0.0687** | **-0.483** | **-0.414** | 0.9–1.4 |
+| C_G8_exact, 5k | 0.8835 | -0.0278 | -0.0397 | -0.0454 | -0.0684 | -0.628 | -0.426 | 0.25–0.43 |
+| **C_G8_exact, 20k** | **0.7754** | **-0.0262** | **-0.0443** | **-0.0482** | **-0.0700** | **-0.566** | **-0.485** | 0.14–1.60 |
 
 - **The lead grows with training.**
   - From 5k to 20k steps, M0's one-step gain shrinks (−0.035 → −0.030 at n_A = 4): plain training makes the model less
@@ -307,7 +314,16 @@ random-grouping controls are [below](#20k-steps-all-seeds).
   - M0 at its fixed η = 0.1: 0.036 at step 1750, then 0.006–0.009 from step 4000 to 20k.
   - M1_file at its learned η: 0.053 → 0.031.
 
-*(C_G8_exact at 20k, more seeds and the random controls: below when they finish.)*
+- **C_G8_exact at 20k (seed 1)** reaches 1.58× M0 at n_A = 1, 1.58–1.60× at n_A = 4 and 2.2× at n_A = 16, and 1.30× on
+  rare identifiers. This meets the handoff's "ideally ≥ 1.5×".
+  - Its base loss is 1.8% worse (0.7754 vs 0.7619), at the edge of criterion 4. Part of that is the 4-file batches: at
+    5k, the plain loss on the same batches cost 1.9%.
+- **After one update** (base + Δ_same at n_A = 4, Δ_unrel ≤ 0.002): M0 0.732, C_G8_exact 0.727, M1_file 0.724. At equal
+  steps, M1_file is the best model once it has seen 4 windows of a file, at no cost to its base loss.
+
+### 20k steps, all seeds
+
+*(seeds 2 and 3, M1_random 20k and C_G8_exact_random 20k: pending, ~02:30)*
 
 ## Figures
 
