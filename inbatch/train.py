@@ -1,0 +1,224 @@
+# train one in-batch learning model (docs/IN_BATCH_LEARNING.md), modeled on ../train.py. from the repo root:
+#   python -m inbatch.train --objective inbatch --group_by file --run_name M1_file
+#   python -m inbatch.train --objective plain --run_name M0_plain        (the baseline: the same grouped data, plain loss)
+# the run lives in out_dir/run_name: config.json, ckpt.pt (resume: run the same command again), model.pt, eval.json (the
+# deployment protocol, inbatch/evaluate.py) and results.json
+import os
+import json
+import math
+import time
+import uuid
+import argparse
+import dataclasses
+import torch
+import wandb
+from architecture.config import ModelConfig
+from .data import FileData, GroupSampler
+from .model import InBatchLM, seq_losses
+from .objective import inbatch_loss, GRAD_MODES
+from .evaluate import run_all
+
+SCRATCH = os.environ.get('SCRATCH', '.')
+p = argparse.ArgumentParser()
+# the objective
+p.add_argument('--objective', default='inbatch', choices=['inbatch', 'plain'])
+p.add_argument('--group_by', default='file', choices=['file', 'random', 'package'])
+p.add_argument('--G_choices', default='1,2,4,8', help='group size, drawn every step')
+p.add_argument('--grad_mode', default='keys', choices=GRAD_MODES)
+p.add_argument('--norm', default='sum', choices=['sum', 'mean'])
+p.add_argument('--w_plain', type=float, default=1.0)
+p.add_argument('--w_cross', type=float, default=1.0)
+p.add_argument('--w_unrel', type=float, default=1.0)
+p.add_argument('--plastic_blocks', type=int, default=3, help='the MLPs of the top n blocks are plastic')
+p.add_argument('--eta_init', type=float, default=0.1)
+p.add_argument('--no_eta_learn', action='store_true')
+# the model (repo defaults, full attention)
+p.add_argument('--seq_len', type=int, default=256)
+p.add_argument('--embed_size', type=int, default=256)
+p.add_argument('--head_num', type=int, default=4)
+p.add_argument('--layer_num', type=int, default=6)
+p.add_argument('--hidden_mult', type=int, default=4)
+# training (../train.py's defaults)
+p.add_argument('--data_dir', default=os.path.join(SCRATCH, 'continual-context-learning', 'data'))
+p.add_argument('--steps', type=int, default=5000)
+p.add_argument('--batch_size', type=int, default=32)
+p.add_argument('--lr', type=float, default=1e-3)
+p.add_argument('--beta2', type=float, default=0.95)
+p.add_argument('--clip', type=float, default=1.0)
+p.add_argument('--seed', type=int, default=1)
+# logging
+p.add_argument('--log_interval', type=int, default=10, help='gradient cosines and update sizes every n steps')
+p.add_argument('--val_interval', type=int, default=250)
+p.add_argument('--val_batches', type=int, default=8)
+p.add_argument('--ckpt_interval', type=int, default=500)
+p.add_argument('--no_eval', action='store_true')
+p.add_argument('--run_name', default=None, help='default: the slurm job name and id')
+p.add_argument('--out_dir', default=os.path.join(SCRATCH, 'continual-context-learning', 'inbatch_runs'))
+p.add_argument('--wandb_project', default='continual-context-learning-inbatch')
+p.add_argument('--wandb_mode', default='online', choices=['online', 'offline', 'disabled'])
+args = p.parse_args()
+if args.run_name is None:
+    if 'SLURM_JOB_ID' in os.environ:
+        args.run_name = f"{os.environ['SLURM_JOB_NAME']}-{os.environ['SLURM_JOB_ID']}"
+    else:
+        args.run_name = f"{args.objective}-{time.strftime('%Y%m%d-%H%M%S')}"
+run_dir = os.path.join(args.out_dir, args.run_name)
+os.makedirs(run_dir, exist_ok=True)
+if os.path.exists(os.path.join(run_dir, 'results.json')):
+    print(f'{run_dir} is already done')
+    raise SystemExit
+
+torch.manual_seed(args.seed)
+torch.set_float32_matmul_precision('highest')
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+fd = FileData(args.data_dir)
+G_choices = [int(g) for g in args.G_choices.split(',')]
+sampler = GroupSampler(fd, 'train', args.seq_len, args.batch_size, args.group_by, G_choices, seed=args.seed, device=device)
+# validation: fixed batches of 8 groups of 4 windows from the tune files (same file), for all models
+val_sampler = GroupSampler(fd, 'tune', args.seq_len, args.batch_size, 'file', [4], seed=999, device=device)
+val_batches = [val_sampler.get() for _ in range(args.val_batches)]
+print(f'pycode_files: {len(fd.tokens):,} tokens, vocab {len(fd.itos)}, {len(fd.split["train"])} train files')
+
+config = ModelConfig(vocab_size=len(fd.itos), seq_len=args.seq_len, embed_size=args.embed_size, head_num=args.head_num,
+                     layer_num=args.layer_num, hidden_mult=args.hidden_mult)
+model = InBatchLM(config, plastic_blocks=args.plastic_blocks, eta_init=args.eta_init).to(device)
+learn_eta = args.objective == 'inbatch' and not args.no_eta_learn
+model.log_eta.requires_grad_(learn_eta)
+n_params = sum(p.numel() for p in model.parameters())
+print(f'{n_params:,} parameters, plastic blocks {model.plastic}')
+with open(os.path.join(run_dir, 'config.json'), 'w') as f:
+    json.dump({'args': vars(args), 'model': dataclasses.asdict(config)}, f, indent=1)
+
+# eta (log_eta) without weight decay: decay would pull it toward eta = 1
+groups = [{'params': [p for n, p in model.named_parameters() if n != 'log_eta']}]
+if learn_eta:
+    groups.append({'params': [model.log_eta], 'weight_decay': 0.0})
+optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=(0.9, args.beta2))
+warmup_steps = args.steps // 10
+def lr_lambda(step):
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    progress = (step - warmup_steps) / (args.steps - warmup_steps)
+    return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
+scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+step = 0
+ckpt_path = os.path.join(run_dir, 'ckpt.pt')
+if os.path.exists(ckpt_path):
+    ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+    model.load_state_dict(ckpt['model'])
+    optimizer.load_state_dict(ckpt['optimizer'])
+    scheduler.load_state_dict(ckpt['scheduler'])
+    sampler.set_state(ckpt['data_rng'])
+    torch.set_rng_state(ckpt['rng'])
+    step = ckpt['step']
+    print(f'resumed from step {step}')
+if os.path.exists(os.path.join(run_dir, 'model.pt')):
+    model.load_state_dict(torch.load(os.path.join(run_dir, 'model.pt'), map_location=device))
+    step = args.steps
+    print('training already done, evaluating model.pt')
+
+def save_checkpoint():
+    tmp = ckpt_path + '.tmp'
+    torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'scheduler': scheduler.state_dict(),
+                'data_rng': sampler.state(), 'rng': torch.get_rng_state(), 'step': step}, tmp)
+    os.replace(tmp, ckpt_path)
+
+id_path = os.path.join(run_dir, 'wandb_id')
+if not os.path.exists(id_path):
+    with open(id_path, 'w') as f:
+        f.write(uuid.uuid4().hex[:12])
+with open(id_path) as f:
+    wandb_id = f.read().strip()
+wandb.init(project=args.wandb_project, name=args.run_name, id=wandb_id, resume='allow', mode=args.wandb_mode, dir=run_dir,
+           config={**vars(args), 'model': dataclasses.asdict(config), 'n_params': n_params,
+                   'slurm_job_id': os.environ.get('SLURM_JOB_ID'), 'code_dir': os.getcwd()})
+
+def objective(x, y, G, stats=False):
+    if args.objective == 'plain':
+        loss = seq_losses(model(x), y).mean()
+        return loss, {'plain': loss.item()}
+    return inbatch_loss(model, x, y, G, grad_mode=args.grad_mode, norm=args.norm, w_plain=args.w_plain,
+                        w_cross=args.w_cross, w_unrel=args.w_unrel, stats=stats)
+
+def val_terms():
+    # the three terms on the fixed tune batches, at the current eta (for the plain model: eta_init), sum normalization as
+    # configured. first_order: the forward value is the same for every grad_mode
+    tot = {}
+    for x, y, G in val_batches:
+        _, t = inbatch_loss(model, x, y, G, grad_mode='first_order', norm=args.norm)
+        for k, v in t.items():
+            tot[k] = tot.get(k, 0) + v / len(val_batches)
+    return tot
+
+model.train()
+step_times = []
+while step < args.steps:
+    x, y, G = sampler.get()
+    if device.type == 'cuda':
+        torch.cuda.synchronize()
+    t0 = time.time()
+    stats = step % args.log_interval == 0
+    loss, terms = objective(x, y, G, stats=stats)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+    optimizer.step()
+    scheduler.step()
+    if device.type == 'cuda':
+        torch.cuda.synchronize()
+    step_times.append(time.time() - t0)
+    log = {'train/loss': loss.item(), 'train/G': G, 'train/grad_norm': grad_norm.item(), 'train/lr': scheduler.get_last_lr()[0],
+           'perf/step_time': step_times[-1]}
+    for k, v in terms.items():
+        log[f'train/{k}'] = v
+    if 'cross' in terms and G > 1:
+        log['train/benefit'] = terms['plain'] - terms['cross'] # what the update from the group-mates gains
+        log[f'train/benefit_G{G}'] = log['train/benefit']
+    if 'unrel' in terms:
+        log['train/damage'] = terms['unrel'] - terms['plain'] # what an update from another group costs
+    if stats:
+        for (b, m), e in zip(((b, m) for b in model.plastic for m in range(1, 4)), model.eta().flatten().tolist()):
+            log[f'eta/block{b}_lin{m}'] = e
+    if device.type == 'cuda':
+        log['perf/peak_mem_gb'] = torch.cuda.max_memory_allocated() / 1e9
+    if step % args.val_interval == 0 or step == args.steps - 1:
+        v = val_terms()
+        for k, val in v.items():
+            log[f'val/{k}'] = val
+        log['val/benefit'] = v['plain'] - v['cross']
+        log['val/damage'] = v['unrel'] - v['plain']
+        print(f"step {step}: loss {loss.item():.4f} (G {G}: {', '.join(f'{k} {t:.4f}' for k, t in terms.items())}), "
+              f"val plain {v['plain']:.4f} cross {v['cross']:.4f} unrel {v['unrel']:.4f}, {step_times[-1]:.3f}s/step", flush=True)
+    wandb.log(log, step=step)
+    step += 1
+    if step % args.ckpt_interval == 0 and step < args.steps:
+        save_checkpoint()
+
+torch.save(model.state_dict(), os.path.join(run_dir, 'model.pt'))
+results = {'args': vars(args), 'model': dataclasses.asdict(config), 'n_params': n_params, 'eta': model.eta().flatten().tolist(),
+           'mean_step_time': sum(step_times[10:]) / (len(step_times) - 10) if len(step_times) > 10 else None,
+           'peak_mem_gb': torch.cuda.max_memory_allocated() / 1e9 if device.type == 'cuda' else None,
+           'val': val_terms()}
+if not args.no_eval:
+    t0 = time.time()
+    ev = run_all(model, fd, args.seq_len, args.norm, device)
+    with open(os.path.join(run_dir, 'eval.json'), 'w') as f:
+        json.dump(ev, f)
+    results['eval_time'] = time.time() - t0
+    for s in ('tune', 'report'):
+        for lab in ('x1', 'abs0.01', 'abs0.03', 'abs0.1'):
+            r = ev[s][lab].get(4)
+            if r:
+                for k in ('same', 'unrel', 'pkg', 'ident'):
+                    wandb.summary[f'eval_{s}/{lab}/nA4/{k}'] = r[k]
+        wandb.summary[f'eval_{s}/base_read'] = ev[f'base_{s}']['read']
+    print(f"eval ({results['eval_time']:.0f}s): base read {ev['base_report']['read']:.4f}; report, n_A 4: " +
+          ', '.join(f"{lab} same {ev['report'][lab][4]['same']:+.4f} unrel {ev['report'][lab][4]['unrel']:+.4f} "
+                    f"ident {ev['report'][lab][4]['ident']:+.4f}" for lab in ev['report'] if 4 in ev['report'][lab]))
+with open(os.path.join(run_dir, 'results.json'), 'w') as f:
+    json.dump(results, f, indent=1)
+if os.path.exists(ckpt_path):
+    os.remove(ckpt_path)
+wandb.finish()
