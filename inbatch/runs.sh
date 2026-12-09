@@ -21,3 +21,30 @@ A_no_unrel_s1   python -m inbatch.train --objective inbatch --w_unrel 0 --seed 1
 A_fixedG8_s1    python -m inbatch.train --objective inbatch --G_choices 8 --seed 1
 A_mean_s1       python -m inbatch.train --objective inbatch --norm mean --seed 1
 A_all_blocks_s1 python -m inbatch.train --objective inbatch --plastic_blocks 6 --seed 1
+# Phase 2b (not in the handoff): does the frontier move when the in-batch terms dominate the loss? (M1_file, seed 1)
+B_wplain0.25_s1 python -m inbatch.train --objective inbatch --w_plain 0.25 --seed 1
+B_wplain0_s1    python -m inbatch.train --objective inbatch --w_plain 0 --seed 1
+# Phase 3, 20k-step pair only (run although Phase 1 was not clearly positive: does the small effect grow with training?)
+P3_M0_plain_20k_s1 python -m inbatch.train --objective plain --steps 20000 --seed 1
+P3_M1_file_20k_s1  python -m inbatch.train --objective inbatch --group_by file --steps 20000 --seed 1
+# follow-up of Phase 2: fixed G = 8 was the best ablation (1 seed): more seeds, and combined with exact meta-gradients
+A_fixedG8_s2    python -m inbatch.train --objective inbatch --G_choices 8 --seed 2
+A_fixedG8_s3    python -m inbatch.train --objective inbatch --G_choices 8 --seed 3
+C_G8_exact_s1   python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --seed 1
+C_G8_exact_s2   python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --seed 2
+C_G8_exact_s3   python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --seed 3
+# the group size trend (1 seed): fixed G = 4, fixed G = 16 (2 files per batch)
+A_fixedG4_s1    python -m inbatch.train --objective inbatch --G_choices 4 --seed 1
+A_fixedG16_s1   python -m inbatch.train --objective inbatch --G_choices 16 --seed 1
+# the plain-loss control on the same batches as A_fixedG8 (4 files x 8 windows)
+M0_G8_s1        python -m inbatch.train --objective plain --G_choices 8 --seed 1
+# the best config so far (fixed G = 8, exact meta-gradients): its random-grouping control, and 20k steps
+C_G8_exact_random_s1 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --seed 1
+C_G8_exact_random_s2 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --seed 2
+C_G8_exact_random_s3 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --seed 3
+P3_C_G8_exact_20k_s1 python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 20000 --seed 1
+# a short in-batch phase on top of a plain-trained model (2000 steps, lr 3e-4, from P3_M0_plain_20k_s1), and its control
+# (the same 2000 steps with the plain loss on the same batches). in-batch training costs 4.3x a plain step: is it cheaper
+# to add plasticity at the end?
+F_C2k_from_M0_20k_s1     python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --steps 2000 --lr 3e-4 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/P3_M0_plain_20k_s1-12139962/model.pt --seed 1
+F_plain2k_from_M0_20k_s1 python -m inbatch.train --objective plain --G_choices 8 --steps 2000 --lr 3e-4 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/P3_M0_plain_20k_s1-12139962/model.pt --seed 1

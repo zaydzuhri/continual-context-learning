@@ -9,7 +9,7 @@
 # - identifier characters of the read windows, of identifiers that also occur in the write windows and are rare in the
 #   train files (< 0.5% of them): delta_ident (the "specifics"). also delta_ident_shared: any identifier of the write windows
 # every file's read windows are fixed across n_A (only the files with room for n_A write windows count at n_A).
-# step sizes: eta x (0.25, 0.5, 1, 2, 4) (the model's trained eta, per matrix) and absolute (0.003 ... 1, all matrices)
+# step sizes: eta x (0.25 ... 4) (the model's trained eta, per matrix) and absolute (0.003 ... 1, all matrices)
 # composition (report split): chains of k files consolidated one after another (k = 1, 4, 16, 4 write windows each), then
 # the read windows of every file of the chain, by how many steps ago it was consolidated, and the unrelated damage
 import os
@@ -23,8 +23,9 @@ from .objective import consolidate, group_grads, apply_step
 
 N_A = (1, 2, 4, 8, 16)
 N_READ, N_PKG, N_UNREL = 4, 4, 8
-MULTS = (0.25, 0.5, 1, 2, 4)
-ABS_ETAS = (0.003, 0.01, 0.03, 0.1, 0.3, 1.0)
+# the handoff's grids, refined to steps of sqrt(2) where the optima are
+MULTS = (0.25, 0.35, 0.5, 0.7, 1, 1.4, 2, 2.8, 4)
+ABS_ETAS = (0.003, 0.01, 0.03, 0.1, 0.14, 0.2, 0.3, 0.4, 0.57, 0.8, 1.0)
 CHAIN_K = (1, 4, 16)
 N_CHAINS, CHAIN_N_A = 16, 4
 RARE = 0.005
@@ -158,13 +159,13 @@ def composition(model, fd, files, pool_files, T, norm, device, seed):
     unrel = [w for f in pool_files for w in f['unrel'][:2]][:32]
     xu, yu = windows(fd, unrel, T, device)
     l0u = position_losses(model, xu, yu).mean().item()
+    # the same chains for every setting
+    all_chains = {k: [[fs[i] for i in torch.randperm(len(fs), generator=gen)[:k].tolist()] for _ in range(N_CHAINS)]
+                  for k in CHAIN_K if k <= len(fs)}
     out = {}
     for lab, eta in settings_of(model):
         out[lab] = {}
-        for k in CHAIN_K:
-            if k > len(fs):
-                continue
-            chains = [[fs[i] for i in torch.randperm(len(fs), generator=gen)[:k].tolist()] for _ in range(N_CHAINS)]
+        for k, chains in all_chains.items():
             W = None
             for t in range(k):
                 xw, yw = windows(fd, [w for c in chains for w in c[t]['write'][:CHAIN_N_A]], T, device)

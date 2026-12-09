@@ -46,6 +46,7 @@ p.add_argument('--lr', type=float, default=1e-3)
 p.add_argument('--beta2', type=float, default=0.95)
 p.add_argument('--clip', type=float, default=1.0)
 p.add_argument('--seed', type=int, default=1)
+p.add_argument('--init', default=None, help='start from this model.pt (e.g. a plain-trained model, for a short in-batch phase)')
 # logging
 p.add_argument('--log_interval', type=int, default=10, help='gradient cosines and update sizes every n steps')
 p.add_argument('--val_interval', type=int, default=250)
@@ -85,6 +86,9 @@ config = ModelConfig(vocab_size=len(fd.itos), seq_len=args.seq_len, embed_size=a
 model = InBatchLM(config, plastic_blocks=args.plastic_blocks, eta_init=args.eta_init).to(device)
 learn_eta = args.objective == 'inbatch' and not args.no_eta_learn
 model.log_eta.requires_grad_(learn_eta)
+if args.init:
+    model.load_state_dict(torch.load(args.init, map_location=device))
+    print(f'initialized from {args.init}')
 n_params = sum(p.numel() for p in model.parameters())
 print(f'{n_params:,} parameters, plastic blocks {model.plastic}')
 with open(os.path.join(run_dir, 'config.json'), 'w') as f:

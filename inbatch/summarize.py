@@ -17,10 +17,10 @@ SCRATCH = os.environ.get('SCRATCH', '.')
 SELECT_N = ('1', '2', '4', '8')
 
 
-def load(runs_dir):
+def load(runs_dir, eval_name='eval.json'):
     runs = {}
     for d in sorted(glob.glob(os.path.join(runs_dir, '*'))):
-        ev, rs = os.path.join(d, 'eval.json'), os.path.join(d, 'results.json')
+        ev, rs = os.path.join(d, eval_name), os.path.join(d, 'results.json')
         if not (os.path.exists(ev) and os.path.exists(rs)):
             continue
         name = os.path.basename(d)
@@ -43,7 +43,8 @@ def select(runs):
             labs = [l for l in ev['tune'] if l.startswith('abs')]
             best = min(labs, key=lambda l: sel_score(ev, 'tune', l, 'same'))
             r['chosen'] = r['free'] = best
-            budgets[r['seed']] = sel_score(ev, 'tune', best, 'unrel')
+            if r['config'] == 'M0_plain' or r['seed'] not in budgets: # (the budget comes from M0_plain, not M0_plain_long)
+                budgets[r['seed']] = sel_score(ev, 'tune', best, 'unrel')
     mean_budget = statistics.mean(budgets.values()) if budgets else float('inf')
     for name, r in runs.items():
         ev = r['eval']
@@ -126,12 +127,53 @@ def tradeoff(runs, configs, n='4'):
     return '\n'.join(out)
 
 
+
+LEVELS = (0.0005, 0.001, 0.002, 0.005)
+
+
+def at_level(pts, lev, key):
+    # pts: one grid's points in order of increasing eta. the best delta reachable with delta_unrel <= lev, interpolating
+    # linearly (in (unrel, delta)) on the segment where delta_unrel first crosses lev
+    best = min((p[key] for p in pts if p['unrel'] <= lev), default=None)
+    for p, q in zip(pts, pts[1:]):
+        if p['unrel'] <= lev < q['unrel']:
+            t = (lev - p['unrel']) / (q['unrel'] - p['unrel'])
+            v = p[key] + t * (q[key] - p[key])
+            best = v if best is None else min(best, v)
+            break
+    return best
+
+
+def frontier(runs, configs, n='4', key='same', split='report'):
+    # matched damage: the best delta (same / ident) at delta_unrel <= level, along each step size grid (absolute, and
+    # multiples of the trained eta), interpolated between grid points; per seed, then mean +- std. descriptive (on the
+    # report files, every model the same way), not a selection
+    lines = [f'| config ({key}, n_A={n}) | ' + ' | '.join(f'Δ_unrel ≤ {l:g}' for l in LEVELS) + ' |', '|---|' + '---|' * len(LEVELS)]
+    for c in configs:
+        rs = [r for r in runs.values() if r['config'] == c]
+        if not rs:
+            continue
+        cells = []
+        for lev in LEVELS:
+            v = []
+            for r in rs:
+                ev = r['eval'][split]
+                grids = [[ev[l][n] for l in ev if l.startswith(pre) and n in ev[l]] for pre in ('abs', 'x')]
+                vals = [at_level(g, lev, key) for g in grids if g]
+                vals = [x for x in vals if x is not None]
+                if vals:
+                    v.append(min(vals))
+            cells.append(ms(v) if len(v) == len(rs) else '-')
+        lines.append(f'| {c} | ' + ' | '.join(cells) + ' |')
+    return '\n'.join(lines)
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--runs_dir', default=os.path.join(SCRATCH, 'continual-context-learning', 'inbatch_runs'))
     p.add_argument('--configs', nargs='*', default=None)
+    p.add_argument('--eval', default='eval.json')
     a = p.parse_args()
-    runs = load(a.runs_dir)
+    runs = load(a.runs_dir, a.eval)
     budgets = select(runs)
     configs = a.configs or sorted({r['config'] for r in runs.values()})
     print('damage budgets (M0 delta_unrel at its chosen eta, tune):', {k: round(v, 4) for k, v in budgets.items()})
@@ -144,6 +186,10 @@ if __name__ == '__main__':
     for key in ('same', 'ident', 'pkg', 'unrel'):
         print(f'\n## Δ_{key} vs n_A (report files, chosen step size)\n')
         print(by_n(runs, configs, key))
+    for n in ('1', '4', '16'):
+        for key in ('same', 'ident'):
+            print(f'\n## Matched damage: best Δ_{key} with Δ_unrel at most a level (report files, n_A = {n}, any step size)\n')
+            print(frontier(runs, configs, n, key))
     print('\n## Composition (report files, 4 write windows per file, chosen step size)\n')
     print(composition(runs, configs))
     print('\n## Every step size (report files)\n')
