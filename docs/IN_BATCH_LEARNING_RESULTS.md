@@ -34,8 +34,10 @@ meets all four Phase 1 criteria. At the 5k steps of Phase 1, it doesn't.**
   - Base loss is 1% worse, mostly from its 4-file batches.
   - The handoff's mixture of group sizes dilutes the signal: G = 1 steps carry none, and one η must serve steps of 1 to
     7 windows. Ablations: fixed G = 8 ≈ 16 > 4 > the mixture. Exact > keys ≈ first-order. Sum > mean normalization.
+  - At 20k the mixture catches up most of the way: 1.30× (M1_file), 1.39× (fixed G = 8, keys), 1.48× (C). After an
+    update M1_file is still the best model (0.723 vs 0.726 and 0.728), because the fixed-G batches cost base loss.
 - **The gain comes from relatedness.** The same objectives on groups of windows from different files are no better than
-  M0 (5k, 3 seeds; 20k, 1 seed each), and they learn a small η. The red flag "M1_random ≈ M1_file" is gone.
+  M0 (3 seeds each, at 5k and at 20k), and they learn a small η. The red flag "M1_random ≈ M1_file" is gone.
 - **Mechanism, as far as the diagnostics show.**
   - Gradients of different files are orthogonal for every model (cosine ≈ 0.0001; the red flag is at 0.1).
   - At 5k, C_G8_exact aligns the gradients of windows of the same file 10% more than M0.
@@ -320,16 +322,17 @@ each). Below, from 5k to 20k steps, matched damage (Δ_unrel ≤ 0.002), mean ov
 
 ### 20k steps, all seeds
 
-Matched damage, report files (3 seeds for M0, M1_file and C_G8_exact; 1 seed for the random-grouping controls). The
+Matched damage, report files (3 seeds each). The
 last column is the loss after the update, base + Δ_same at n_A = 4, Δ_unrel ≤ 0.002:
 
 | config, 20k | seeds | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | Δ_pkg n_A=4 | after the update |
 |---|---|---|---|---|---|---|---|---|---|---|
 | M0_plain | 3 | 0.7648 ± 0.0026 | -0.0178 ± 0.0010 | -0.0293 ± 0.0014 | -0.0309 ± 0.0023 | -0.0410 ± 0.0102 | -0.438 ± 0.016 | -0.376 ± 0.015 | -0.0018 | 0.7339 ± 0.0034 |
 | **M1_file** | 3 | **0.7633 ± 0.0016** | -0.0212 ± 0.0017 | -0.0376 ± 0.0010 | **-0.0401 ± 0.0012** | -0.0663 ± 0.0034 | -0.503 ± 0.023 | -0.437 ± 0.020 | -0.0024 | **0.7232 ± 0.0012** |
-| M1_random | 1 | 0.7656 | -0.0188 | -0.0320 | -0.0336 | -0.0447 | -0.476 | -0.402 | -0.0026 | 0.7320 |
+| M1_random | 3 | 0.7634 ± 0.0034 | -0.0183 ± 0.0009 | -0.0304 ± 0.0023 | -0.0315 ± 0.0031 | -0.0466 ± 0.0020 | -0.461 ± 0.016 | -0.383 ± 0.017 | -0.0019 | 0.7319 ± 0.0003 |
+| A_fixedG8 (keys) | 3 | 0.7693 ± 0.0020 | -0.0223 ± 0.0011 | -0.0395 ± 0.0019 | -0.0430 ± 0.0021 | -0.0710 ± 0.0025 | -0.523 ± 0.020 | -0.463 ± 0.019 | -0.0032 | 0.7262 ± 0.0011 |
 | **C_G8_exact** | 3 | 0.7734 ± 0.0019 | **-0.0252 ± 0.0011** | **-0.0418 ± 0.0022** | **-0.0458 ± 0.0021** | **-0.0715 ± 0.0020** | **-0.563 ± 0.004** | **-0.464 ± 0.019** | -0.0039 | 0.7276 ± 0.0007 |
-| C_G8_exact_random | 1 | 0.7662 | -0.0182 | -0.0307 | -0.0317 | -0.0427 | -0.439 | -0.387 | -0.0021 | 0.7345 |
+| C_G8_exact_random | 3 | 0.7634 ± 0.0043 | -0.0180 ± 0.0010 | -0.0310 ± 0.0013 | -0.0321 ± 0.0019 | -0.0461 ± 0.0047 | -0.452 ± 0.011 | -0.386 ± 0.005 | -0.0021 | 0.7313 ± 0.0061 |
 
 At the step size chosen by the handoff's rule. The damage budget is P3_M0_plain_20k's Δ_unrel (+0.0043 to +0.0051 on
 the tune files): `python -m inbatch.summarize --eval eval2.json --baseline P3_M0_plain_20k`.
@@ -338,9 +341,10 @@ the tune files): `python -m inbatch.summarize --eval eval2.json --baseline P3_M0
 |---|---|---|---|---|---|---|---|---|---|
 | M0_plain | 3 | 0.7648 ± 0.0026 | abs0.8 | -0.0278 ± 0.0057 | -0.4332 ± 0.0215 | +0.0062 ± 0.0038 | +0.0044 ± 0.0002 | 0.065 | 10.4 |
 | **M1_file** | 3 | 0.7633 ± 0.0016 | ×1 (η 0.23–1.65) | **-0.0410 ± 0.0012** | -0.4518 ± 0.0214 | +0.0003 ± 0.0003 | +0.0023 ± 0.0001 | 0.215 | 11.1 |
-| M1_random | 1 | 0.7656 | ×4 (trained η 0.07–0.27) | -0.0336 | -0.3968 | -0.0008 | +0.0017 | 0.241 | 11.1 |
+| M1_random | 3 | 0.7634 ± 0.0034 | ×4 (trained η 0.07–0.27) | -0.0315 ± 0.0031 | -0.3803 ± 0.0150 | +0.0005 ± 0.0012 | +0.0018 ± 0.0003 | 0.224 | 11.1 |
+| A_fixedG8 (keys) | 3 | 0.7693 ± 0.0020 | ×1 | -0.0430 ± 0.0020 | -0.4614 ± 0.0181 | -0.0018 ± 0.0013 | +0.0019 ± 0.0001 | 0.238 | 11.1 |
 | **C_G8_exact** | 3 | 0.7734 ± 0.0019 | ×1 (η 0.14–1.60) | **-0.0471 ± 0.0013** | -0.4788 ± 0.0096 | -0.0028 ± 0.0008 | +0.0023 ± 0.0002 | 0.288 | 11.1 |
-| C_G8_exact_random | 1 | 0.7662 | ×4 | -0.0307 | -0.3464 | -0.0013 | +0.0008 | 0.286 | 11.1 |
+| C_G8_exact_random | 3 | 0.7634 ± 0.0043 | ×4 | -0.0312 ± 0.0010 | -0.3523 ± 0.0108 | -0.0011 ± 0.0002 | +0.0010 ± 0.0002 | 0.292 | 11.1 |
 
 Composition at a shared step size (η = 0.4; 20k):
 
@@ -349,8 +353,9 @@ Composition at a shared step size (η = 0.4; 20k):
 | M0_plain (3) | -0.0219 | -0.0181 | -0.0161 | -0.0170 | -0.0225 | -0.0200 | -0.0233 | -0.0268 | +0.0009 / +0.0029 / +0.0084 |
 | M1_file (3) | -0.0247 | -0.0250 | -0.0208 | -0.0206 | -0.0262 | -0.0239 | -0.0278 | -0.0333 | +0.0007 / +0.0030 / +0.0083 |
 | C_G8_exact (3) | -0.0270 | -0.0273 | -0.0235 | -0.0226 | -0.0285 | -0.0262 | -0.0311 | -0.0365 | +0.0008 / +0.0035 / +0.0088 |
-| M1_random (1) | -0.0241 | -0.0197 | -0.0209 | -0.0180 | -0.0236 | -0.0216 | -0.0254 | -0.0356 | +0.0007 / +0.0031 / +0.0100 |
-| C_G8_exact_random (1) | -0.0214 | -0.0187 | -0.0201 | -0.0182 | -0.0229 | -0.0210 | -0.0247 | -0.0329 | +0.0009 / +0.0033 / +0.0103 |
+| M1_random (3) | -0.0218 | -0.0171 | -0.0180 | -0.0162 | -0.0228 | -0.0202 | -0.0246 | -0.0295 | +0.0010 / +0.0034 / +0.0101 |
+| A_fixedG8 (keys) (3) | -0.0261 | -0.0274 | -0.0227 | -0.0222 | -0.0285 | -0.0260 | -0.0296 | -0.0358 | +0.0006 / +0.0031 / +0.0084 |
+| C_G8_exact_random (3) | -0.0227 | -0.0193 | -0.0177 | -0.0180 | -0.0233 | -0.0210 | -0.0249 | -0.0286 | +0.0008 / +0.0035 / +0.0097 |
 
 ![20k trade-off](figures/inbatch_20k_tradeoff.png)
 
@@ -360,12 +365,23 @@ The absolute grid stops at η = 1, which cuts off the n_A = 1 curves of the 20k 
 1.6). The matched-damage tables use the multiplier grid too, so they are not affected. The retention panel is at a shared
 η = 0.4.
 
+**Which part of C matters at 20k.** In order:
+- M1_file (G mixture, keys mode): 1.30× M0 at n_A = 4, no base-loss cost.
+- A_fixedG8 (fixed G = 8, keys mode): 1.39×, base +0.6%.
+- C_G8_exact (fixed G = 8, exact gradients): 1.48×, base +1.1%.
+
+At 5k the fixed group size was the big step (1.00× → 1.19×). At 20k the mixture has caught up most of the way, and the
+two changes add about equal parts. The 4-file batches' base-loss cost eats into the fixed-G variants. After one update,
+M1_file is still the best model (0.723 vs 0.726 and 0.728).
+
 **The handoff's criteria, at 20k steps, for M1_file (the handoff's own configuration):**
 1. **Met.** Δ_same is −0.041 ± 0.001 vs −0.028 ± 0.006 at the chosen settings: 1.47×, outside the seed spread.
    - At matched damage: 1.19× at n_A = 1, 1.28–1.30× at n_A = 4, 1.62× at n_A = 16.
    - C_G8_exact: 1.69× at the chosen settings; 1.42×, 1.43–1.48× and 1.74× at matched damage.
-2. **Met.** M1_file beats M1_random (1 seed) on Δ_same (−0.040 vs −0.034) and on identifiers (−0.437 vs −0.402).
-   C_G8_exact beats its random control by more (−0.046 vs −0.032; −0.464 vs −0.387). The random controls sit near M0.
+2. **Met** (3 seeds each).
+   - M1_file beats M1_random on Δ_same (−0.040 ± 0.001 vs −0.032 ± 0.003) and on identifiers (−0.437 vs −0.383).
+   - C_G8_exact beats its random control by more (−0.046 vs −0.032; −0.464 vs −0.386).
+   - Both random controls match M0 (−0.031) at the same base loss: steps on unrelated windows teach nothing.
 3. **Met.** Δ_unrel is +0.0023 vs M0's +0.0044 at the chosen settings.
 4. **Met.**
    - M1_file's base loss is 0.7633 ± 0.0016 vs 0.7648 ± 0.0026: no cost.
@@ -441,8 +457,9 @@ default.**
    - Package transfer is tiny (about 10% of the same-file gain) for every model.
 
 **What I'd do next:**
-- *(running at 02:30)* Seeds 2 and 3 of the 20k random-grouping controls. Fixed G = 8 in keys mode at 20k (3 seeds),
-  to separate the two changes in C. A 40k-step M0 / M1_file pair, to see whether the lead keeps growing.
+- *(running)* A 40k-step M0 / M1_file pair, to see whether the lead keeps growing.
+- Fixed group size with more files per batch (e.g. G = 8 over a batch of 64), to remove the base-loss cost of the
+  4-file batches.
 - Train with the deployment's sequence of steps, e.g. 2–4 chained group steps, so composition is rehearsed.
 - A model large enough that the step is not competing with in-context attention over the same 256 characters.
 - Check whether the benefit survives the RMS-normalized deployment rule that makes dynamic evaluation strong
