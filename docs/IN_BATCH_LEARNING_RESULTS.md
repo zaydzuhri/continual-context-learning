@@ -27,6 +27,8 @@ meets all four Phase 1 criteria. At the 5k steps of Phase 1, it doesn't.**
   - Its base loss is the same (0.763 vs 0.765), and the loss after an update is the best of all models (0.723 vs 0.734).
   - Plain training makes the model *less* plastic as it trains (M0's one-step gain shrinks from 5k to 20k). In-batch
     training keeps it plastic.
+  - At 40k (1 seed) the lead holds at about 1.2× (1.27× under the handoff's rule) rather than growing: M0 stops losing
+    plasticity after 20k.
 - **A fixed group size of 8 plus exact meta-gradients (C_G8_exact) is better still, and works already at 5k.**
   - At matched damage it gets 1.26–1.53× M0 at 5k and 1.42–1.74× at 20k (3 seeds each, outside the seed spread), and
     1.2–1.3× on rare identifiers.
@@ -50,7 +52,7 @@ meets all four Phase 1 criteria. At the 5k steps of Phase 1, it doesn't.**
   - A short in-batch phase (2k steps) on top of a plain 20k model barely helps (3–12%).
   - Damage to unrelated text accumulates linearly over sequential steps for every model (hole 2). The gains on earlier
     files do persist through 15 later steps, and the in-batch models keep their advantage (1.2–1.3× at a shared η).
-  - The advantage is not largest on identifiers (relative 1.15–1.3×, vs 1.2–1.7× on all characters), although
+  - The advantage is not largest on identifiers (relative 1.1–1.2× at 20k, vs 1.2–1.7× on all characters), although
     identifiers carry the largest absolute gains for every model.
   - Package transfer is tiny for every model.
 
@@ -144,7 +146,7 @@ and on rare identifiers (Δ_ident):
 | config | n_A=1, ≤ 0.001 | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | n_A=16, ≤ 0.005 |
 |---|---|---|---|---|---|---|
 | M0_plain | -0.393 ± 0.017 | -0.471 ± 0.016 | -0.294 ± 0.009 | -0.346 ± 0.006 | -0.267 ± 0.002 | -0.324 ± 0.002 |
-| M0_plain_long | -0.364 | -0.390 | -0.308 | -0.356 | -0.266 | -0.307 |
+| M0_plain_long | -0.364 | -0.411 | -0.308 | -0.356 | -0.266 | -0.307 |
 | M1_file | -0.435 ± 0.024 | -0.517 ± 0.020 | -0.312 ± 0.015 | -0.363 ± 0.016 | -0.281 ± 0.008 | -0.336 ± 0.011 |
 | M1_random | -0.404 ± 0.023 | -0.482 ± 0.023 | -0.284 ± 0.015 | -0.337 ± 0.014 | -0.257 ± 0.004 | -0.311 ± 0.001 |
 
@@ -231,9 +233,9 @@ Can plasticity be added cheaply at the end, instead of paying 4.3× per step all
 
 | run | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 |
 |---|---|---|---|---|---|---|---|
-| P3_M0_plain_20k (start) | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.436 | -0.372 |
-| + 2k steps plain loss (F_plain2k) | 0.7646 | -0.0174 | -0.0290 | -0.0313 | -0.0287 | -0.441 | -0.376 |
-| + 2k steps C_G8_exact objective (F_C2k) | 0.7653 | -0.0182 | -0.0305 | -0.0323 | -0.0321 | -0.467 | -0.383 |
+| P3_M0_plain_20k (start) | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.466 | -0.372 |
+| + 2k steps plain loss (F_plain2k) | 0.7646 | -0.0174 | -0.0290 | -0.0313 | -0.0287 | -0.475 | -0.376 |
+| + 2k steps C_G8_exact objective (F_C2k) | 0.7653 | -0.0182 | -0.0305 | -0.0323 | -0.0321 | -0.483 | -0.383 |
 
 Over the plain control it gains only 3–12% (1 seed), far from the 1.26–1.53× of training with the objective from the
 start. η barely moved (0.10 → 0.13 at lr 3e-4), but η doesn't matter at matched damage. In this form, plasticity has to
@@ -327,12 +329,12 @@ last column is the loss after the update, base + Δ_same at n_A = 4, Δ_unrel �
 
 | config, 20k | seeds | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | Δ_pkg n_A=4 | after the update |
 |---|---|---|---|---|---|---|---|---|---|---|
-| M0_plain | 3 | 0.7648 ± 0.0026 | -0.0178 ± 0.0010 | -0.0293 ± 0.0014 | -0.0309 ± 0.0023 | -0.0410 ± 0.0102 | -0.438 ± 0.016 | -0.376 ± 0.015 | -0.0018 | 0.7339 ± 0.0034 |
+| M0_plain | 3 | 0.7648 ± 0.0026 | -0.0178 ± 0.0010 | -0.0293 ± 0.0014 | -0.0309 ± 0.0023 | -0.0410 ± 0.0102 | -0.465 ± 0.014 | -0.376 ± 0.015 | -0.0018 | 0.7339 ± 0.0034 |
 | **M1_file** | 3 | **0.7633 ± 0.0016** | -0.0212 ± 0.0017 | -0.0376 ± 0.0010 | **-0.0401 ± 0.0012** | -0.0663 ± 0.0034 | -0.503 ± 0.023 | -0.437 ± 0.020 | -0.0024 | **0.7232 ± 0.0012** |
-| M1_random | 3 | 0.7634 ± 0.0034 | -0.0183 ± 0.0009 | -0.0304 ± 0.0023 | -0.0315 ± 0.0031 | -0.0466 ± 0.0020 | -0.461 ± 0.016 | -0.383 ± 0.017 | -0.0019 | 0.7319 ± 0.0003 |
+| M1_random | 3 | 0.7634 ± 0.0034 | -0.0183 ± 0.0009 | -0.0304 ± 0.0023 | -0.0315 ± 0.0031 | -0.0466 ± 0.0020 | -0.470 ± 0.022 | -0.383 ± 0.017 | -0.0019 | 0.7319 ± 0.0003 |
 | A_fixedG8 (keys) | 3 | 0.7693 ± 0.0020 | -0.0223 ± 0.0011 | -0.0395 ± 0.0019 | -0.0430 ± 0.0021 | -0.0710 ± 0.0025 | -0.523 ± 0.020 | -0.463 ± 0.019 | -0.0032 | 0.7262 ± 0.0011 |
 | **C_G8_exact** | 3 | 0.7734 ± 0.0019 | **-0.0252 ± 0.0011** | **-0.0418 ± 0.0022** | **-0.0458 ± 0.0021** | **-0.0715 ± 0.0020** | **-0.563 ± 0.004** | **-0.464 ± 0.019** | -0.0039 | 0.7276 ± 0.0007 |
-| C_G8_exact_random | 3 | 0.7634 ± 0.0043 | -0.0180 ± 0.0010 | -0.0310 ± 0.0013 | -0.0321 ± 0.0019 | -0.0461 ± 0.0047 | -0.452 ± 0.011 | -0.386 ± 0.005 | -0.0021 | 0.7313 ± 0.0061 |
+| C_G8_exact_random | 3 | 0.7634 ± 0.0043 | -0.0180 ± 0.0010 | -0.0310 ± 0.0013 | -0.0321 ± 0.0019 | -0.0461 ± 0.0047 | -0.479 ± 0.013 | -0.386 ± 0.005 | -0.0021 | 0.7313 ± 0.0061 |
 
 At the step size chosen by the handoff's rule. The damage budget is P3_M0_plain_20k's Δ_unrel (+0.0043 to +0.0051 on
 the tune files): `python -m inbatch.summarize --eval eval2.json --baseline P3_M0_plain_20k`.
@@ -361,9 +363,9 @@ Composition at a shared step size (η = 0.4; 20k):
 
 ![20k by n_A](figures/inbatch_20k_by_n.png)
 
-The absolute grid stops at η = 1, which cuts off the n_A = 1 curves of the 20k in-batch models (their trained η reaches
-1.6). The matched-damage tables use the multiplier grid too, so they are not affected. The retention panel is at a shared
-η = 0.4.
+For the 20k and 40k models the absolute grid goes up to η = 4 (the trade-off panels show Δ_unrel ≤ 0.03). The plain
+models and the random controls had not reached the 0.002 damage level at n_A = 1 by η = 1; this changed only the
+identifier column at n_A = 1 (M0: −0.438 → −0.465). The retention panel is at a shared η = 0.4.
 
 **Which part of C matters at 20k.** In order:
 - M1_file (G mixture, keys mode): 1.30× M0 at n_A = 4, no base-loss cost.
@@ -388,8 +390,8 @@ M1_file is still the best model (0.723 vs 0.726 and 0.728).
    - C_G8_exact is +1.1% (0.7734), mostly its 4-file batches.
 
 **"Strong success" conditions:**
-- **Partly.** The advantage is *not* largest on identifier characters. Relative to M0 it is smaller there: 1.15–1.16×
-  for M1_file and 1.23–1.29× for C, vs 1.2–1.6× on all characters. Identifiers are where the absolute gains are largest
+- **Partly.** The advantage is *not* largest on identifier characters. Relative to M0 it is smaller there: 1.08–1.16×
+  for M1_file and 1.21–1.23× for C, vs 1.2–1.6× on all characters. Identifiers are where the absolute gains are largest
   (−0.44 to −0.56 nats), for every model, M0 included.
 - **It holds at n_A = 16 and over k = 4 and 16 sequential steps:** 1.2× and 1.3× M0 at η = 0.4, with equal damage.
 - **Package transfer** is better in relative terms (1.3–2.2×) but tiny in absolute terms (0.002–0.004 nats).
@@ -397,6 +399,45 @@ M1_file is still the best model (0.723 vs 0.726 and 0.728).
 Red flags: none. Gains are not limited to the trained amount of data (they are largest at n_A = 16, more than the 7
 mates seen in training). Damage is lower at the chosen settings. Cross-group cosine ≈ 0.0001. Base loss is the same.
 M1_random < M1_file.
+
+### 40k steps (1 seed)
+
+Does the lead keep growing? The M0 / M1_file pair at 40k steps (~3.8 epochs, cosine schedule over 40k), against the
+same seed at 5k and 20k. Matched damage, report files:
+
+| run (seed 1) | base loss | n_A=1, ≤ 0.002 | n_A=4, ≤ 0.001 | n_A=4, ≤ 0.002 | n_A=16, ≤ 0.002 | ident n_A=1, ≤ 0.002 | ident n_A=4, ≤ 0.002 | after the update | trained η |
+|---|---|---|---|---|---|---|---|---|---|
+| M0_plain, 5k | 0.8703 | -0.0203 | -0.0309 | -0.0351 | -0.0370 | -0.473 | -0.344 | 0.8352 | (0.1, unused) |
+| M1_file, 5k | 0.8665 | -0.0212 | -0.0315 | -0.0359 | -0.0593 | -0.494 | -0.346 | 0.8306 | 0.29–0.41 |
+| M0_plain, 20k | 0.7619 | -0.0166 | -0.0281 | -0.0301 | -0.0315 | -0.466 | -0.372 | 0.7317 | (0.1, unused) |
+| M1_file, 20k | 0.7624 | -0.0202 | -0.0365 | -0.0388 | -0.0687 | -0.483 | -0.414 | 0.7236 | 0.23–1.42 |
+| M0_plain, 40k | 0.7326 | -0.0167 | -0.0312 | -0.0319 | -0.0510 | -0.454 | -0.423 | 0.7007 | (0.1, unused) |
+| **M1_file, 40k** | **0.7322** | **-0.0202** | **-0.0364** | **-0.0387** | **-0.0618** | **-0.509** | -0.427 | **0.6935** | 0.14–2.07 |
+
+M1_file / M0 (seed 1):
+
+| | n_A = 1 | n_A = 4 | n_A = 16 | handoff's rule |
+|---|---|---|---|---|
+| 5k | 1.04× | 1.02× | 1.60× | 1.05× |
+| 20k | 1.22× | 1.29× | 2.18× | 1.43× |
+| 40k | 1.21× | 1.17–1.21× | 1.21× | 1.27× (−0.0385 vs −0.0303) |
+
+- **The lead holds but doesn't keep growing.**
+  - M1_file's one-step gain is the same at 40k as at 20k (−0.039 at n_A = 4).
+  - M0 stops losing plasticity after 20k and recovers some at n_A = 16 (−0.032 → −0.051).
+  - The ratio settles at about 1.2× for n_A ≤ 4, still with the same base loss, and M1_file is still the better model
+    after an update (0.694 vs 0.701).
+  - With one seed, 1.2× vs 1.3× is within the 20k seed spread.
+- **At a shared η = 0.4, the better-trained plain model takes much less damage.**
+  - After a chain of 16 files, Δ_unrel is +0.0011 for M0 40k, vs +0.0033 for M1_file 40k and +0.008 for both at 20k.
+  - M1_file 40k gains 10% more along the chain (−0.0258 vs −0.0234, mean over k = 16).
+  - So at 40k the in-batch model's extra one-step gain partly comes with extra damage per unit η; the matched-damage
+    numbers above account for that.
+
+![training length](figures/inbatch_length_by_n.png)
+
+M0 and M1_file at 5k (3 seeds), 20k (3 seeds) and 40k (1 seed). The retention panel is at η = 0.4, which overshoots for
+the 5k models.
 
 ## Figures
 
@@ -438,7 +479,8 @@ default.**
      the handoff's rule.
    - The pattern matches V1's growing lead in the TTT-E2E work: training through the update is a slow signal, so
      5k-step comparisons understate it.
-   - Whether the lead keeps growing past 20k is open.
+   - It doesn't keep growing past 20k: at 40k (1 seed) it is about 1.2× at n_A ≤ 4, with the same base loss, as M0
+     stops losing plasticity. In this setup, in-batch training buys a lasting 1.2–1.3× more learning per step.
 5. **How it works, as far as the diagnostics show.**
    - Gradients of different files are orthogonal for every model, so there is no shared "always good" direction being
      exploited.
@@ -457,7 +499,7 @@ default.**
    - Package transfer is tiny (about 10% of the same-file gain) for every model.
 
 **What I'd do next:**
-- *(running)* A 40k-step M0 / M1_file pair, to see whether the lead keeps growing.
+- More seeds at 40k, and C_G8_exact at 40k.
 - Fixed group size with more files per batch (e.g. G = 8 over a batch of 64), to remove the base-loss cost of the
   4-file batches.
 - Train with the deployment's sequence of steps, e.g. 2–4 chained group steps, so composition is rehearsed.
@@ -548,6 +590,9 @@ of the update, where this work changes the model.
 - **The 20k damage budget** comes from P3_M0_plain_20k (`summarize --baseline P3_M0_plain_20k`), not from the 5k M0.
 - **Composition is compared at a shared absolute η** (0.2 at 5k, 0.4 at 20k), not at each model's chosen η. The chosen η
   differ (M0 0.57–0.8) and dominate the multi-step damage.
+- **The absolute grid goes up to η = 4 for the 20k and 40k models** (re-evaluated at 05:40). The plain 20k models and the
+  random controls had not reached the 0.002 damage level at n_A = 1 by η = 1. Shared settings reproduced the earlier
+  evaluation to 3e-7. The old evaluations are kept as eval2_grid1.json.
 
 ## Runs
 

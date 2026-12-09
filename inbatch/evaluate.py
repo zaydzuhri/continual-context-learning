@@ -25,7 +25,7 @@ N_A = (1, 2, 4, 8, 16)
 N_READ, N_PKG, N_UNREL = 4, 4, 8
 # the handoff's grids, refined to steps of sqrt(2) where the optima are
 MULTS = (0.25, 0.35, 0.5, 0.7, 1, 1.4, 2, 2.8, 4)
-ABS_ETAS = (0.003, 0.01, 0.03, 0.1, 0.14, 0.2, 0.3, 0.4, 0.57, 0.8, 1.0)
+ABS_ETAS = (0.003, 0.01, 0.03, 0.1, 0.14, 0.2, 0.3, 0.4, 0.57, 0.8, 1.0, 1.4, 2.0, 2.8, 4.0) # (> 1: well-trained plain models)
 CHAIN_K = (1, 4, 16)
 N_CHAINS, CHAIN_N_A = 16, 4
 RARE = 0.005

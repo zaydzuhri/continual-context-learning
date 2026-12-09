@@ -30,6 +30,8 @@ def tradeoff(ax, runs, configs, n, key):
         labs = [l for l in rs[0]['eval']['report'] if l.startswith('abs') and n in rs[0]['eval']['report'][l]]
         u = [statistics.mean([r['eval']['report'][l][n]['unrel'] for r in rs]) for l in labs]
         s = [statistics.mean([r['eval']['report'][l][n][key] for r in rs]) for l in labs]
+        # drop the overshooting end of the grid (it only stretches the y axis)
+        u, s = zip(*[(x, y) for x, y in zip(u, s) if x <= 0.03])
         ax.plot(u, s, marker='o', ms=3, label=f'{c} ({len(rs)})')
     ax.set_xscale('symlog', linthresh=1e-4)
     ax.set_xlim(-1e-4, 0.03)
@@ -95,8 +97,9 @@ if __name__ == '__main__':
         for j, n in enumerate(('1', '4', '16')):
             tradeoff(axs[i, j], runs, configs, n, key)
     axs[0, 0].legend(fontsize=8)
+    top = max(float(l[3:]) for r in runs.values() if r['config'] in configs for l in r['eval']['report'] if l.startswith('abs'))
     fig.suptitle('one SGD step on the plastic MLPs (report files): gain on the file vs damage to unrelated text, '
-                 'absolute step sizes 0.003 ... 1')
+                 f'absolute step sizes 0.003 ... {top:g} (Δ_unrel ≤ 0.03)')
     fig.tight_layout()
     fig.savefig(os.path.join(a.out, f'{a.prefix}_tradeoff.png'), dpi=110)
     fig, axs = plt.subplots(1, 3, figsize=(15, 4.2))
