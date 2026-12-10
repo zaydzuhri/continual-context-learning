@@ -120,7 +120,7 @@ def inbatch_loss(model, x, y, G, grad_mode='keys', norm='sum', w_plain=1.0, w_cr
     return loss, terms
 
 
-def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=None, form='copies'):
+def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=None, form='copies', write=None):
     """ one-pass in-batch learning (docs/ONE_PASS_IN_BATCH_LEARNING.md). x, y (B, T), B = K G, sequence b in group b // G
     (the same batches as inbatch_loss). the windows of every group are split into `rounds` consecutive parts (default G:
     one window per round), run one round after another like the micro-batches of gradient accumulation: round p has its
@@ -138,13 +138,14 @@ def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=Non
     of those that ran with an unrelated step, 'later' of the other windows.
     form: 'copies' builds every group's weights w - eta S_k (model.GroupLinear); 'attention' never builds them and applies
     the step as linear attention over the group's earlier tokens (model.GroupKVLinear): cheaper with many small groups,
-    and the step is not rounded into bf16 weights. the same values and gradients (no p_unrel) """
+    and the step is not rounded into bf16 weights. the same values and gradients (no p_unrel).
+    write: with 2 rounds, the number of windows of each group in the first round (default G/2; 1: the first window
+    writes the step and all the others read it, the deployment step on one window) """
     if form == 'attention':
-        return onepass_attention(model, x, y, G, rounds, keys)
+        return onepass_attention(model, x, y, G, rounds, keys, write)
     B = x.shape[0]
     K = B // G
-    R = G if rounds is None else min(rounds, G)
-    bounds = [p * G // R for p in range(R + 1)]
+    R, bounds = round_bounds(G, rounds, write)
     xs, ys = x.view(K, G, -1), y.view(K, G, -1)
     Ws = flat(model.plastic_weights())
     n = len(model.matrices)
@@ -190,13 +191,20 @@ def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=Non
     return sum(sums.values()) / B, terms
 
 
-def onepass_attention(model, x, y, G, rounds=None, keys=False):
+def round_bounds(G, rounds=None, write=None):
+    # the rounds of onepass_loss: their number R, and bounds such that round p has windows bounds[p] to bounds[p+1] - 1
+    R = G if rounds is None else min(rounds, G)
+    if write is not None and R == 2:
+        return R, [0, min(write, G - 1), G]
+    return R, [p * G // R for p in range(R + 1)]
+
+
+def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None):
     # onepass_loss in the attention form (see there): per plastic matrix, every group's earlier tokens (U: inputs, D: the
     # gradients of their windows' own losses with respect to the outputs) are the keys and values of the later rounds
     B = x.shape[0]
     K = B // G
-    R = G if rounds is None else min(rounds, G)
-    bounds = [p * G // R for p in range(R + 1)]
+    R, bounds = round_bounds(G, rounds, write)
     xs, ys = x.view(K, G, -1), y.view(K, G, -1)
     Ws = flat(model.plastic_weights())
     n = len(model.matrices)
@@ -224,7 +232,7 @@ def onepass_attention(model, x, y, G, rounds=None, keys=False):
     return sum(sums.values()) / B, terms
 
 
-def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0):
+def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0, write=None):
     """ one-pass in-batch learning across training steps (docs/ONE_PASS_IN_BATCH_LEARNING.md, data.StreamSampler). every
     row b of the batch is a stream of windows: the windows of one group (one file), one per training step, then the next
     group. row b runs with the weights W - eta S_b, S_b the summed gradients of the row's earlier windows of its group,
@@ -232,53 +240,66 @@ def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0):
     a new group runs with no step, or with probability p_unrel with the previous group's S_b (an unrelated step). any other
     row runs with no step with probability p_drop (its gradient still joins S_b), so that a share of about p_drop of the
     windows trains the model without a step. one forward and one backward pass per window. state: a dict that keeps the
-    S_b between training steps. calls backward itself, returns (the mean loss, terms) like onepass_loss """
+    S_b between training steps. calls backward itself, returns (the mean loss, terms) like onepass_loss.
+    write (B,) bool (data.StreamSampler's write/read split): a row whose window writes runs with no step and adds its
+    gradient to S_b; a row whose window doesn't only reads S_b. then every step is made of gradients taken at the
+    model's own weights (none at weights already moved by the step), as at deployment. None: every window does both """
     B = x.shape[0]
     eta = model.eta().flatten()
     Ws = flat(model.plastic_weights())
     n = len(model.matrices)
-    S = state.get('S')
+    S = state.get('S') # (B, out, in) per matrix: every row's step so far (carried on whole; S_run is what runs now)
+    S_run = None
     unrel = torch.zeros(B, dtype=torch.bool, device=x.device)
     drop = torch.zeros(B, dtype=torch.bool, device=x.device)
     if S is not None:
         unrel = first & (torch.rand(B, device=x.device) < p_unrel)
         drop = ~first & (torch.rand(B, device=x.device) < p_drop)
-        keep = ((~first & ~drop) | unrel).to(S[0].dtype)[:, None, None]
-        S = [s * keep for s in S]
+        reads = ~first if write is None else ~write
+        keep = ((reads & ~drop) | unrel).to(S[0].dtype)[:, None, None]
+        S_run = [s * keep for s in S]
     sink = {}
-    W = per_block([GroupWeights(w, eta[m], None if S is None else S[m], B, sink, m, 2.0 if keys else 1.0)
+    W = per_block([GroupWeights(w, eta[m], None if S_run is None else S_run[m], B, sink, m, 2.0 if keys else 1.0)
                    for m, w in enumerate(Ws)], n)
     l = model.losses(model(x, W=W, hidden=True), y) # (B,)
     l.mean().backward()
     g = [sink[m] * B for m in range(len(Ws))] # every row's gradient of its own loss, (B, out, in)
     # the next step's S: the row's group so far (a row that started a group starts its sum here)
     new = (~first).to(g[0].dtype)[:, None, None]
-    state['S'] = g if S is None else [s * new + gj for s, gj in zip(S, g)]
+    add = 1.0 if write is None else write.to(g[0].dtype)[:, None, None]
+    state['S'] = [gj * add for gj in g] if S is None else [s * new + gj * add for s, gj in zip(S, g)]
     plain = first & ~unrel
     terms = {'first': l[plain].mean().item() if plain.any() else float('nan')}
     if unrel.any():
         terms['unrel'] = l[unrel].mean().item()
-    if (~first & ~drop).any():
+    if write is not None:
+        reads = ~write & ~drop
+        terms['first'] = l[write].mean().item() # (here: the windows that ran without a step, the writers)
+        if reads.any():
+            terms['later'] = l[reads].mean().item()
+    elif (~first & ~drop).any():
         terms['later'] = l[~first & ~drop].mean().item()
     if drop.any():
         terms['dropped'] = l[drop].mean().item()
     # the largest step (relative to its matrix, over rows and matrices) and the largest row loss: a row whose steps grow
     # window by window (the sequential steps diverge) shows here first
-    if S is not None:
-        terms['step_rel_max'] = max((eta[m].detach() * S[m].flatten(1).norm(dim=1) / w.detach().float().norm()).max().item()
+    if S_run is not None:
+        terms['step_rel_max'] = max((eta[m].detach() * S_run[m].flatten(1).norm(dim=1) / w.detach().float().norm()).max().item()
                                     for m, w in enumerate(Ws))
     terms['row_loss_max'] = l.max().item()
     return l.mean().item(), terms
 
 
 @torch.no_grad()
-def stream_staleness(model, x, y, first, state, hist):
+def stream_staleness(model, x, y, first, state, hist, write=None):
     """ a diagnostic for stream_loss: how out of date the carried step is. for every row whose window continues a group
     that started within hist (the earlier batches (x, y, first), oldest first), recompute the row's step at the current
     weights, by the same rule (window by window, each at the step of the windows before it), and compare it with the
     carried step state['S'], whose gradients were taken with older parameters. no step dropout or unrelated steps (those
-    change the rule). returns the relative difference of the two steps, their cosine, and the mean loss of the rows'
-    current windows with no step, the carried step and the recomputed step """
+    change the rule). with the write/read split (write, and hist entries (x, y, first, write)): the rows whose window
+    reads, and the recomputed step is the sum of the group's writing windows' gradients at the current weights. returns
+    the relative difference of the two steps, their cosine, and the mean loss of the rows' current windows with no step,
+    the carried step and the recomputed step """
     S = state.get('S')
     if S is None or not hist:
         return {}
@@ -286,20 +307,23 @@ def stream_staleness(model, x, y, first, state, hist):
     eta = model.eta().flatten().detach()
     Ws = [w.detach() for w in flat(model.plastic_weights())]
     n = len(model.matrices)
-    firsts = torch.stack([f for _, _, f in hist]) # (H, B)
+    firsts = torch.stack([h[2] for h in hist]) # (H, B)
     idx = torch.arange(len(hist), device=x.device)[:, None].expand_as(firsts)
     start = torch.where(firsts, idx, -1).max(0).values # (B,) where the row's group started (-1: before hist)
-    rows = ~first & (start >= 0)
+    rows = (~first if write is None else ~write) & (start >= 0)
     if not rows.any():
         return {}
     fresh = [torch.zeros_like(s) for s in S]
-    for i, (xi, yi, _) in enumerate(hist):
+    for i, (xi, yi, _, *wi) in enumerate(hist):
         on = rows & (start <= i)
+        if write is not None:
+            on = on & wi[0] # (only the writing windows make the step, each at the model's own weights)
         if not on.any():
             continue
         sink = {}
         with torch.enable_grad(): # (the gradients the parameters get here are cleared before the training step)
-            W = per_block([GroupWeights(w, eta[m], fresh[m], B, sink, m) for m, w in enumerate(Ws)], n)
+            W = per_block([GroupWeights(w, eta[m], None if write is not None else fresh[m], B, sink, m)
+                           for m, w in enumerate(Ws)], n)
             l = model.losses(model(xi, W=W, hidden=True), yi)
             (l * on).sum().backward()
         fresh = [f + sink[m].to(f.dtype) * on[:, None, None] for m, f in enumerate(fresh)]

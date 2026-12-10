@@ -253,8 +253,8 @@ class GroupKVLinear(torch.autograd.Function):
             du = torch.baddbmm(du.view(K, (B // K) * T, C), b * (-scale * ctx.f).to(dt), U.to(dt)).view(B, T, C)
             acc = torch.promote_types(dt, torch.float32)
             dscale = -(a.to(acc) * b.to(acc)).sum().to(scale.dtype)
-        if ctx.sink is not None:
-            ctx.sink[ctx.m] = (uc.reshape(K, (B // K) * T, C), gc.reshape(K, (B // K) * T, -1))
+        if ctx.sink is not None: # (detached: u's history holds the other matrices' nodes, which hold the sink, a cycle)
+            ctx.sink[ctx.m] = (uc.detach().reshape(K, (B // K) * T, C), gc.detach().reshape(K, (B // K) * T, -1))
         return du.to(u.dtype), dw.to(w.dtype), dscale, None, None, None, None, None, None
 
 

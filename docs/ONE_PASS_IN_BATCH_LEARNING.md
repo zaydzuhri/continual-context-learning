@@ -133,7 +133,7 @@ with the current weights.)
 
 **The model without any step is never trained directly.** The first window of every group runs with the model's own
 weights, so it is trained directly. With group sizes drawn from 1, 2, 4, 8, that is 47% of the windows within a training
-step (halves: more than half). Across training steps, every row is in a group most of the time, and only 17% of the
+step (halves: more than half). Across training steps, every row is in a group most of the time, and only 27% of the
 windows ran without a step: there `--onepass_drop q` runs each other window without its step with probability $q$
 (its gradient still joins the step), so that about $q$ of the windows train the model without a step.
 
@@ -176,6 +176,7 @@ with Δ_unrel at most the given level (report files), as in the analyses file. "
 | plain, step sizes learned afterwards (plain_learnedeta_s1) | 1.950 | −0.035 | −0.047 | −0.052 | 1.915 | 1 |
 | two-pass `keys` (T_M1_file_s1) | 1.944 | −0.071 | −0.112 | −0.110 | 1.873 | 3.4 |
 | one pass, halves (3 seeds) | 1.953 ± 0.006 | −0.059 ± 0.001 | −0.098 ± 0.006 | −0.080 ± 0.001 | 1.894 | 1.35 |
+| one pass, halves, `--onepass_keys` | 1.954 | −0.060 | −0.102 | −0.085 | 1.894 | 1.5 |
 | one pass, in order | 1.945 | −0.060 | −0.106 | −0.079 | 1.885 | 2.2 |
 | one pass, in order, `--onepass_keys` | 1.955 | −0.067 | −0.116 | −0.089 | 1.888 | 2.2 |
 | one pass, across training steps | 1.968 | −0.078 | −0.135 | −0.103 | 1.890 | 1.9 |
@@ -200,11 +201,12 @@ What this shows:
   2.5 times as many steps. Runs at 48k steps are below (pending).
 - Across training steps, the step is the most useful of all (−0.078, more than the two-pass −0.071), but the base loss
   is 0.012 worse than the plain model on the same batches (1.968 against 1.956), so the loss after the step is about the
-  same as in order and halves. Only 17% of its windows ran without a step (47% within a training step), which is the
+  same as in order and halves. Only 27% of its windows ran without a step (47% within a training step), which is the
   likely reason: the objective puts more weight on the step and less on the model without it. The `--onepass_drop` runs
   test this (pending). The stream batches themselves cost 0.006 (plain on stream batches: 1.956 against 1.950), because
   a row keeps the same file for several training steps.
-- The keys option makes the step 11% more useful, and costs 0.010 of base loss.
+- The keys option makes the step of in order 11% more useful and costs 0.010 of base loss. For halves it adds little
+  (2% for one window, 6% for four).
 
 **Several steps on the same window at deployment** (`multistep.py`, question 8 of the analyses file). The best Δ_same
 with up to 32 steps, against one step (one window, Δ_unrel ≤ 0.005): two-pass −0.112 → −0.136 (+21%), halves −0.097 →
@@ -239,10 +241,47 @@ split into two micro-batches costs 1.05 times plain. Halves in the copies form c
 accumulation over two micro-batches costs. (The 384 × 6 model is too small for this: there, even eight plain
 micro-batches cost 3.1 times one batch, from kernel launches.)
 
-**Stability.** In order with 42 plastic matrices diverged (NaN at step 6750), and so did two runs across training steps
-with the keys option (steps 3000 and 12750). Halves, and in order with the top 3 MLPs, trained stably. In order and
-across steps, the steps are sequential: each window's gradient is taken at weights already moved by the earlier windows'
-steps, so the inner loop is up to 7 SGD steps with a learned step size, which can run away when the step size reaches
-the stability limit for some file. With halves, every gradient in the step is taken at the model's own weights, and
-there is one step, as at deployment. (Being diagnosed: the largest step relative to its matrix stayed near 5% until the
-divergence, so it is not a slow growth.)
+**Stability.** In order with 42 plastic matrices diverged (NaN at step 6750, and again at step 6688 when rerun), and
+so did three runs across training steps: two with the keys option (steps 3000 and 12750) and one without (step 2532, the
+rerun of the across-steps run that measures staleness; the first run of that configuration survived 24k steps). Halves,
+and in order with the top 3 MLPs, trained stably in every run. The diagnostic at the divergence of the across-steps runs:
+the largest step relative to its matrix (`step_rel_max`, over rows and matrices) is about 5% in every logged step, and
+then 7·10⁹ (keys) and 4·10⁷ (no keys) at the step that breaks, with a row loss of 10³³ and 10²⁵. So one row's step ran
+away within a few training steps. In order with 42 matrices breaks at the same training step in both runs (step 6687):
+there, the windows of the first round have loss 2.4 and those of the later rounds 5·10²⁴, so the steps ran away over
+the 8 rounds of one batch.
+
+The reason is that the steps are sequential: in order and across steps, each window's gradient is taken at weights
+already moved by the earlier windows' step, and joins the step. A step that is too large gives a large loss on the next
+window, a large gradient, and a still larger step. With the keys option, the doubled step in the backward pass also
+inflates the output gradients that the lower matrices' steps are made of. Halves has no such loop: every gradient in a
+step is taken at the model's own weights, and there is one step, as at deployment.
+
+**The write/read split.** The same structure works across training steps (`--stream --onepass_write half` or `1`): in
+each row's group, the first windows write (they run with no step, and their gradients make the step) and the later ones
+only read it. Then every step is made of gradients taken at the model's own weights (at the parameters of the training
+step that wrote them), no window's gradient is taken at weights moved by a step, and training uses exactly the deployment
+rule. Within a training step, `--onepass_rounds 2 --onepass_write 1` makes one window per group write and the others read
+its step: every reading window then trains exactly the one-window deployment step, which question 8 of the analyses file
+asks to put the emphasis on. Results are pending.
+
+**Staleness across training steps** (`--staleness_every`, `objective.stream_staleness`: recompute each row's step at the
+current parameters, from its stored earlier windows, and compare). For the sequential rule, early in training:
+
+| Training step | Relative difference of the steps | Cosine | Loss with no step | With the carried step | With the recomputed step |
+|---|---|---|---|---|---|
+| 250 | 0.08 | 0.997 | 5.133 | 4.878 | 4.872 |
+| 1000 | 0.24 | 0.973 | 3.849 | 3.476 | 3.451 |
+| 2500 | 0.45 | 0.911 | 2.565 | 2.321 | 2.299 |
+
+So at the peak learning rate, the carried step is noticeably out of date: it gives about 8% less benefit than the
+recomputed one (0.244 against 0.266 at step 2500). Part of the difference is the sequential rule itself, which amplifies
+small differences in the early windows' gradients. The runs with the write/read split measure it without that.
+
+**Step dropout across training steps** (`--onepass_drop`; these two runs had a bug, since fixed: a dropped window also
+restarted its row's step). Base loss and benefit trade about one for one: base loss 1.968, 1.966, 1.959 and Δ_same
+(1 window, ≤ 0.001) −0.078, −0.073, −0.066 for dropout 0, 0.2, 0.4, so the loss after the step stays at 1.890 to 1.893.
+
+**Deployment with one step per window** (`multistep.py --sequential`, 4 windows): it helps every model by about the same
+small amount, whether the model was trained with one step per window or not (in order: −0.075 to −0.079 at ≤ 0.001 and
+−0.141 to −0.164 at ≤ 0.005; two-pass: −0.108 to −0.111 and −0.176 to −0.192).

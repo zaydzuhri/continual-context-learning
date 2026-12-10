@@ -111,7 +111,10 @@ for G, rounds in ((2, None), (3, None), (4, 2)):
 
 # the stream objective: 3 training steps at fixed parameters (no optimizer step in between). row b reads the summed
 # gradients of its group's earlier windows (from the earlier steps), and starts a new group where first[b]
-for plastic_blocks, plastic_attention in ((1, False), (2, True)):
+# with writes: the write/read split (a row whose window writes runs without the step and adds its gradient to it; a row
+# whose window doesn't only reads it)
+for (plastic_blocks, plastic_attention), writes in (((1, False), None), ((2, True), None),
+                                                    ((2, True), ([True, True], [True, True], [False, False]))):
     model = make_model(plastic_blocks, plastic_attention)
     params = dict(model.named_parameters())
     names = model.matrix_names()
@@ -119,31 +122,38 @@ for plastic_blocks, plastic_attention in ((1, False), (2, True)):
     for t, first in enumerate(([True, True], [False, True], [False, False])):
         x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
         model.zero_grad(set_to_none=True)
-        loss, _ = stream_loss(model, x, y, torch.tensor(first), state)
+        write = None if writes is None else torch.tensor(writes[t])
+        loss, _ = stream_loss(model, x, y, torch.tensor(first), state, write=write)
         eta = params['log_eta'].exp().flatten()
         total = 0
         for b in range(2):
             if first[b]:
                 S_ref[b] = {nm: torch.zeros_like(params[nm]) for nm in names}
+            reads = not first[b] if writes is None else not writes[t][b]
             p = dict(params)
             for m, nm in enumerate(names):
-                p[nm] = params[nm] - eta[m] * S_ref[b][nm]
+                p[nm] = params[nm] - eta[m] * S_ref[b][nm] * reads
             l = seq_losses(functional_call(model, p, (x[b:b+1],)), y[b:b+1]).sum()
             g = torch.autograd.grad(l, [p[nm] for nm in names], retain_graph=True)
-            S_ref[b] = {nm: S_ref[b][nm] + gj.detach() for nm, gj in zip(names, g)}
+            if writes is None or writes[t][b]:
+                S_ref[b] = {nm: S_ref[b][nm] + gj.detach() for nm, gj in zip(names, g)}
             total = total + l
         ref = torch.autograd.grad(total / 2, list(params.values()), allow_unused=True)
-        tag = f'stream, blocks {plastic_blocks}, attention {plastic_attention}, step {t}'
+        tag = f'stream, blocks {plastic_blocks}, attention {plastic_attention}, writes {writes is not None}, step {t}'
         check(f'{tag}: loss', abs(loss - total.item() / 2), 1e-12)
         err = max(((q.grad if q.grad is not None else torch.zeros_like(q)) -
                    (r if r is not None else torch.zeros_like(q))).abs().max().item() for q, r in zip(params.values(), ref))
         check(f'{tag}: parameter gradients', err, 1e-10)
-        hist.append((x, y, torch.tensor(first)))
+        hist.append((x, y, torch.tensor(first), write))
     # the staleness diagnostic at the same fixed parameters: the recomputed step is the carried one (row 0 continues
-    # a group that started 2 steps ago; the parameters did not change)
+    # a group that started 2 steps ago; the parameters did not change). with writes: both rows read
     x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
-    st = stream_staleness(model, x, y, torch.tensor([False, True]), state, hist)
-    check(f'stream staleness, blocks {plastic_blocks}: recomputed step', st['stale/rel_diff'], 1e-10)
-    check(f'stream staleness, blocks {plastic_blocks}: loss', abs(st['stale/loss_carried'] - st['stale/loss_fresh']), 1e-12)
+    if writes is None:
+        st = stream_staleness(model, x, y, torch.tensor([False, True]), state, hist)
+    else:
+        st = stream_staleness(model, x, y, torch.tensor([False, False]), state, hist, write=torch.tensor([False, False]))
+    check(f'stream staleness, blocks {plastic_blocks}, writes {writes is not None}: recomputed step', st['stale/rel_diff'], 1e-10)
+    check(f'stream staleness, blocks {plastic_blocks}, writes {writes is not None}: loss',
+          abs(st['stale/loss_carried'] - st['stale/loss_fresh']), 1e-12)
 
 print('ALL OK' if not failures else f'FAILED: {failures}')

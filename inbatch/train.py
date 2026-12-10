@@ -16,7 +16,7 @@ import wandb
 from architecture.config import ModelConfig
 from .data import FileData, GroupSampler, StreamSampler
 from .model import InBatchLM, seq_losses
-from .objective import inbatch_loss, onepass_loss, stream_loss, GRAD_MODES, FORMS
+from .objective import inbatch_loss, onepass_loss, stream_loss, stream_staleness, GRAD_MODES, FORMS
 from .evaluate import run_all
 
 SCRATCH = os.environ.get('SCRATCH', '.')
@@ -37,6 +37,9 @@ p.add_argument('--onepass_rounds', type=int, default=None, help='onepass (within
                'group (default G: one window per round; 2: the first half of the group writes, the second half reads)')
 p.add_argument('--onepass_keys', action='store_true', help="onepass: the keys option (the step's part of the input "
                'gradients counted twice)')
+p.add_argument('--onepass_write', default=None, help='onepass: the windows of each group that write the step, the '
+               'others only read it. within a step (with --onepass_rounds 2): k (1: one window writes, the others read), '
+               'default half. --stream: half or k, default none (every window writes and reads, in order)')
 p.add_argument('--onepass_form', default='copies', choices=['copies', 'attention'], help='onepass (within a training '
                'step): build every group\'s weights (copies) or apply the step as linear attention (attention)')
 p.add_argument('--onepass_drop', type=float, default=0.0, help='onepass --stream: the probability that a window that is '
@@ -108,7 +111,8 @@ fd = FileData(args.data_dir, args.data_name)
 G_choices = [int(g) for g in args.G_choices.split(',')]
 if args.stream:
     assert args.objective in ('plain', 'onepass')
-    sampler = StreamSampler(fd, 'train', args.seq_len, args.batch_size, G_choices, seed=args.seed, device=device)
+    sampler = StreamSampler(fd, 'train', args.seq_len, args.batch_size, G_choices, seed=args.seed, device=device,
+                            write=args.onepass_write)
 else:
     sampler = GroupSampler(fd, 'train', args.seq_len, args.batch_size, args.group_by, G_choices, seed=args.seed, device=device)
 # validation: fixed batches of 8 groups of 4 windows from the tune files (same file), for all models
@@ -186,13 +190,15 @@ wandb.init(project=args.wandb_project, name=re.sub(r'-\d+$', '', args.run_name),
                    'slurm_job_id': os.environ.get('SLURM_JOB_ID'), 'code_dir': os.getcwd()})
 
 carry = {} # (onepass: the previous batch's steps, for --onepass_unrel)
-def objective(x, y, G, stats=False):
+def objective(x, y, G, stats=False, write=None):
     # (the loss to backpropagate, terms). onepass backpropagates itself and returns the loss as a float
-    if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group)
-        return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel, p_drop=args.onepass_drop)
+    if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group; write: see StreamSampler)
+        return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel, p_drop=args.onepass_drop,
+                           write=write if args.onepass_write is not None else None)
     if args.objective == 'onepass':
         return onepass_loss(model, x, y, G, rounds=args.onepass_rounds, keys=args.onepass_keys,
-                            p_unrel=args.onepass_unrel, carry=carry, form=args.onepass_form)
+                            p_unrel=args.onepass_unrel, carry=carry, form=args.onepass_form,
+                            write=None if args.onepass_write in (None, 'half') else int(args.onepass_write))
     if args.objective == 'plain':
         loss = model.losses(model(x, hidden=True), y).mean()
         return loss, {'plain': loss.item()}
@@ -215,23 +221,24 @@ model.train()
 step_times = []
 hist, staleness = [], [] # (stream: the last batches, for --staleness_every)
 while step < args.steps:
-    x, y, G = sampler.get()
+    x, y, G, *rest = sampler.get() # (stream: also the write flags)
+    write = rest[0] if rest else None
     stale = {}
     if args.stream and args.staleness_every:
         if step % args.staleness_every == 0:
             with amp():
-                stale = stream_staleness(model, x, y, G, carry, hist)
+                stale = stream_staleness(model, x, y, G, carry, hist, write=write if args.onepass_write is not None else None)
             if stale:
                 staleness.append({'step': step, **stale})
                 print(f"step {step} staleness: " + ', '.join(f'{k[6:]} {v:.4g}' for k, v in stale.items()), flush=True)
-        hist = (hist + [(x, y, G)])[-16:]
+        hist = (hist + [(x, y, G, write)])[-16:]
     if device.type == 'cuda':
         torch.cuda.synchronize()
     t0 = time.time()
     stats = step % args.log_interval == 0
     optimizer.zero_grad(set_to_none=True)
     with amp():
-        loss, terms = objective(x, y, G, stats=stats)
+        loss, terms = objective(x, y, G, stats=stats, write=write)
     if torch.is_tensor(loss):
         loss.backward()
         loss = loss.item()

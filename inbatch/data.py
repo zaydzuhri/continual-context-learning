@@ -171,15 +171,25 @@ class StreamSampler:
     stream of windows. a row takes a group of G windows of one file (G drawn from G_choices, the file picked with
     probability proportional to its length among the files with room for G windows, the windows placed like
     GroupSampler's file groups, in random order), gives one window per training step, then takes the next group. the rows
-    are at different positions in their groups, and a batch has windows of B files. returns x, y (B, T) and first (B,)
-    bool: the row's window is the first of its group. (two runs with the same seed see the same batches) """
-    def __init__(self, fd, split, seq_len, batch_size, G_choices, seed, device='cpu'):
+    are at different positions in their groups, and a batch has windows of B files. returns x, y (B, T), first (B,)
+    bool: the row's window is the first of its group, and write (B,) bool: the row's window writes the step (None: every
+    window, the sequential rule). write: None, 'half' (the first G // 2 windows of a group of G, at least 1) or k (the
+    first k, at most G - 1, at least 1); the other windows of the group only read the step. (two runs with the same seed
+    see the same batches) """
+    def __init__(self, fd, split, seq_len, batch_size, G_choices, seed, device='cpu', write=None):
         self.groups = GroupSampler(fd, split, seq_len, batch_size, 'file', G_choices, seed, device) # (for eligible())
         self.fd, self.T, self.B, self.device = fd, seq_len, batch_size, device
         self.G_choices = list(G_choices)
         self.gen = torch.Generator().manual_seed(seed)
         self.queues = [[] for _ in range(batch_size)]
         self.pool = {}
+        self.write = write
+
+    def n_write(self, G):
+        if self.write is None:
+            return G
+        k = G // 2 if self.write == 'half' else int(self.write)
+        return max(1, min(k, G - 1))
 
     def draw_file(self, G):
         # files drawn in bulk (one multinomial over all files per 1024 draws)
@@ -198,18 +208,22 @@ class StreamSampler:
             starts = self.fd.start[f] + place_windows(G, self.fd.length[f].item(), W, self.gen)
             w = self.fd.tokens[starts[:, None] + torch.arange(W)].long()
             if G == 1 or not has_duplicates(w, G):
-                return starts.tolist()
+                k = self.n_write(G)
+                return [(st, i < k) for i, st in enumerate(starts.tolist())] # (start, writes)
 
     def get(self):
-        starts, first = [], []
+        starts, first, write = [], [], []
         for q in self.queues:
             first.append(not q)
             if not q:
                 q.extend(self.new_group())
-            starts.append(q.pop(0))
+            st, wr = q.pop(0)
+            starts.append(st)
+            write.append(wr)
         idx = torch.tensor(starts)[:, None] + torch.arange(self.T + 1)
         w = self.fd.tokens[idx].long()
-        return w[:, :-1].to(self.device), w[:, 1:].to(self.device), torch.tensor(first, device=self.device)
+        return (w[:, :-1].to(self.device), w[:, 1:].to(self.device), torch.tensor(first, device=self.device),
+                torch.tensor(write, device=self.device))
 
     def state(self):
         return {'gen': self.gen.get_state(), 'queues': [list(q) for q in self.queues],
