@@ -198,7 +198,23 @@ group sizes), and 19 GB. All four runs are submitted.
 
 The plain controls are done (matched damage, n_A = 4): with learned step sizes for all 42 matrices, −0.072 at 24k
 (−0.052 for the top 3 MLPs) and −0.061 at 48k (−0.062 for all 6 MLPs, −0.042 for the top 3 MLPs). So for the plain
-48k model, the attention projections add nothing beyond the 6 MLPs. The two keys runs are still running.
+48k model, the attention projections add nothing beyond the 6 MLPs.
+
+keys_file_mixG_allblocks_attn_s1 (24k) is done. Seed 1 on the same batches, report files, n_A = 4:
+
+| Model | Δ_same, matched damage | Δ_same, Δ_unrel ≤ 0.005 | Base loss | Loss after the step (matched damage) |
+|---|---|---|---|---|
+| plain, step sizes learned for the 42 matrices | −0.072 | −0.104 | 1.950 | 1.878 |
+| keys, top 3 MLPs (T_M1_file_s1) | −0.110 | −0.182 | 1.944 | 1.834 |
+| keys, all 6 blocks with attention | −0.115 | −0.192 | 1.955 | 1.840 |
+
+So at 24k it trains stably and gives the same benefit as the top 3 MLPs at matched damage (a little more at larger
+damage), but its base loss is 0.011 higher, so the loss after the step is 0.006 higher. It is 1.6× the plain model
+with learned step sizes for the same 42 matrices (the top 3 MLPs: 2.1×). The learned step sizes of the attention
+projections are small (at most 0.07) except the query and key of the first block (0.13 and 0.11). The largest is the
+down projection of block 4 (5.4), as in the other runs. Step sizes of different matrices are not directly comparable.
+A step takes 0.22 s and 19 GB (top 3 MLPs: 0.14 s, 12.5 GB). At 24k there is no keys run with all 6 MLPs and no
+attention, so the 24k run cannot separate the attention projections from the extra blocks; the 48k run can.
 
 ## Ideas not run yet
 
