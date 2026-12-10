@@ -432,8 +432,15 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
   text much more (validation: +0.088 against +0.011 at the trained step sizes). Test: the unrelated term from the same
   batch in the attention form (`--onepass_unrel p`: the reading windows of a fraction p of the groups read another
   group's step), onepass_halves_attnform_unrel{0.25,0.5}_file_mixG_s1: worse, the more groups read another group's step
-  (−0.053 and −0.048 against −0.060). The 768 run with it was cancelled. Next: a larger weight on the reading windows'
-  loss, onepass_halves_attnform_wread{2,4}_file_mixG_s1.
+  (−0.053 and −0.048 against −0.060). The 768 run with it was cancelled. But two-pass without its unrelated term
+  (keys_file_mixG_nounrel_s1) gets −0.062 and −0.086 (1 and 4 windows), the same as halves (−0.060 and −0.082): the gap
+  between halves and two-pass is the unrelated term, which two-pass adds with an extra forward pass. Weighting the
+  reading loss 2 and 4 times (onepass_halves_attnform_wread{2,4}_file_mixG_s1) trades base loss for benefit (base loss
+  +0.017 and +0.048, Δ_same −0.064 and −0.067). Adding the unrelated term to halves helps little: with two-pass's term
+  weights −0.055, with a second pass of the reading windows on another group's step (1.5 passes) −0.062 (four windows
+  −0.089 against −0.082). Runs: onepass_halves_attnform_unrel0.5_wread2_file_mixG_s1 and
+  onepass_halves_attnform_unrelpass_file_mixG_s1. Pending: w768_onepass_halves_attnform_unrelpass_file_mixG_s1, and
+  two-pass without the unrelated term at 768 (w768_keys_file_mixG_nounrel_s1).
 - Larger model (768 wide, 12 layers, 24k steps on the 1B-token data): w768_plain_s1, w768_keys_file_mixG_s1 (two-pass),
   w768_onepass_halves_attnform_file_mixG_s1.
 

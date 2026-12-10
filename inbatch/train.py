@@ -49,6 +49,8 @@ p.add_argument('--staleness_every', type=int, default=0, help='onepass --stream:
                'the carried step is (objective.stream_staleness)')
 p.add_argument('--onepass_w_read', type=float, default=1.0, help='onepass, attention form: the weight of the loss of '
                'the windows that read a step (the later rounds), against 1 for those that write it')
+p.add_argument('--onepass_unrel_pass', action='store_true', help='onepass, attention form: run the reading windows a '
+               "second time with another group's step (the unrelated term on top, like two-pass; not one pass)")
 p.add_argument('--onepass_unrel', type=float, default=0.0, help="onepass: the probability that a group's first window "
                'runs with the step of a group of the previous batch. with --onepass_form attention (within a step): the '
                "probability that a group's later rounds read the step of another group of the same batch")
@@ -202,6 +204,7 @@ def objective(x, y, G, stats=False, write=None):
     if args.objective == 'onepass':
         return onepass_loss(model, x, y, G, rounds=args.onepass_rounds, keys=args.onepass_keys,
                             p_unrel=args.onepass_unrel, carry=carry, form=args.onepass_form, w_read=args.onepass_w_read,
+                            unrel_pass=args.onepass_unrel_pass,
                             write=None if args.onepass_write in (None, 'half') else int(args.onepass_write))
     if args.objective == 'plain':
         loss = model.losses(model(x, hidden=True), y).mean()

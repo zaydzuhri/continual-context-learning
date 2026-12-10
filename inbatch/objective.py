@@ -120,7 +120,8 @@ def inbatch_loss(model, x, y, G, grad_mode='keys', norm='sum', w_plain=1.0, w_cr
     return loss, terms
 
 
-def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=None, form='copies', write=None, w_read=1.0):
+def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=None, form='copies', write=None, w_read=1.0,
+                 unrel_pass=False):
     """ one-pass in-batch learning (docs/ONE_PASS_IN_BATCH_LEARNING.md). x, y (B, T), B = K G, sequence b in group b // G
     (the same batches as inbatch_loss). the windows of every group are split into `rounds` consecutive parts (default G:
     one window per round), run one round after another like the micro-batches of gradient accumulation: round p has its
@@ -143,7 +144,7 @@ def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=Non
     write: with 2 rounds, the number of windows of each group in the first round (default G/2; 1: the first window
     writes the step and all the others read it, the deployment step on one window) """
     if form == 'attention':
-        return onepass_attention(model, x, y, G, rounds, keys, write, unrel=p_unrel, w_read=w_read)
+        return onepass_attention(model, x, y, G, rounds, keys, write, unrel=p_unrel, w_read=w_read, unrel_pass=unrel_pass)
     assert w_read == 1.0, 'w_read: attention form only'
     B = x.shape[0]
     K = B // G
@@ -201,13 +202,15 @@ def round_bounds(G, rounds=None, write=None):
     return R, [p * G // R for p in range(R + 1)]
 
 
-def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None, unrel=0.0, w_read=1.0):
+def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None, unrel=0.0, w_read=1.0, unrel_pass=False):
     # onepass_loss in the attention form (see there): per plastic matrix, every group's earlier tokens (U: inputs, D: the
     # gradients of their windows' own losses with respect to the outputs) are the keys and values of the later rounds.
     # unrel: the probability that a group's later rounds read the step of another group of the same batch (the next
     # group, cyclically) instead of their own: the unrelated term of the two-pass objective, from the same batch and the
     # same parameters. (or a (K,) bool tensor: which groups). w_read: the weight of the later rounds' losses in the
-    # training loss (the windows that read a step), against 1 for the first round's
+    # training loss (the windows that read a step), against 1 for the first round's. unrel_pass: run the last round a
+    # second time, every group with the next group's step (the unrelated term on top of the own step, like two-pass;
+    # one more forward and backward pass of those windows)
     B = x.shape[0]
     K = B // G
     R, bounds = round_bounds(G, rounds, write)
@@ -219,17 +222,24 @@ def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None, unrel
         unrel = torch.rand(K, device=x.device) < unrel if K > 1 and unrel > 0 else torch.zeros(K, dtype=torch.bool, device=x.device)
     src = torch.where(unrel, (torch.arange(K, device=x.device) + 1) % K, torch.arange(K, device=x.device)) # whose step
     sums = {'first': 0.0, 'later': 0.0, 'unrel': 0.0}
-    for p in range(R):
-        Gp = bounds[p + 1] - bounds[p]
-        xp = xs[:, bounds[p]:bounds[p + 1]].reshape(K * Gp, -1)
-        yp = ys[:, bounds[p]:bounds[p + 1]].reshape(K * Gp, -1)
+    shift = (torch.arange(K, device=x.device) + 1) % K
+    extra = unrel_pass and R > 1 and K > 1
+    for p in range(R + extra):
+        q = min(p, R - 1) # (the extra pass repeats the last round)
+        Gp = bounds[q + 1] - bounds[q]
+        xp = xs[:, bounds[q]:bounds[q + 1]].reshape(K * Gp, -1)
+        yp = ys[:, bounds[q]:bounds[q + 1]].reshape(K * Gp, -1)
         eta = model.eta().flatten()
         sink = {} if p < R - 1 else None # (the last round's tokens are nobody's step)
-        W = per_block([GroupKV(w, eta[m], None if U[m] is None else U[m][src], None if D[m] is None else D[m][src], K, sink,
+        sp = shift if p == R else src
+        W = per_block([GroupKV(w, eta[m], None if U[m] is None else U[m][sp], None if D[m] is None else D[m][sp], K, sink,
                                m, 2.0 if keys else 1.0) for m, w in enumerate(Ws)], n)
         l = model.losses(model(xp, W=W, hidden=True), yp) # (K Gp,)
         wp = 1.0 if p == 0 else w_read
         (wp * l.sum() / B).backward()
+        if p == R: # (the unrelated pass)
+            sums['unrel'] += l.sum().item()
+            continue
         if sink is not None:
             for m in range(len(Ws)):
                 u, gy = sink[m]
@@ -243,11 +253,12 @@ def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None, unrel
             sums['later'] += lg[~unrel].sum().item()
             sums['unrel'] += lg[unrel].sum().item()
     terms = {'first': sums['first'] / (K * bounds[1])}
-    n_unrel = int(unrel.sum())
-    if R > 1 and n_unrel < K:
-        terms['later'] = sums['later'] / ((K - n_unrel) * (G - bounds[1]))
+    k_unrel = int(unrel.sum())
+    n_unrel = k_unrel * (G - bounds[1]) + (K * (G - bounds[R - 1]) if extra else 0) # (windows run with another's step)
+    if R > 1 and k_unrel < K:
+        terms['later'] = sums['later'] / ((K - k_unrel) * (G - bounds[1]))
     if R > 1 and n_unrel > 0:
-        terms['unrel'] = sums['unrel'] / (n_unrel * (G - bounds[1]))
+        terms['unrel'] = sums['unrel'] / n_unrel
     return sum(sums.values()) / B, terms
 
 

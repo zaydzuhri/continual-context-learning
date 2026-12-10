@@ -316,6 +316,7 @@ smaller `pycode_tok` data, so part of that base-loss difference is the data.)
 | plain, step sizes learned afterwards (w768_plain_learnedeta_s1) | 1.779 | −0.032 | −0.049 | −0.051 | 1.747 | 1 |
 | two-pass `keys` (w768_keys_file_mixG_s1) | 1.778 | −0.057 | −0.091 | −0.086 | 1.721 | 2.5 |
 | one pass, halves, attention form (w768_onepass_halves_attnform_file_mixG_s1) | 1.781 | −0.038 | −0.072 | −0.054 | 1.743 | 1.09 |
+| one pass, halves, attention form, G = 8 (w768_onepass_halves_attnform_file_G8_s1) | 1.845 | −0.075 | −0.126 | −0.109 | 1.770 | 1.16 |
 
 At this size halves keeps only 67% of the two-pass benefit at Δ_unrel ≤ 0.001 (79% at ≤ 0.005), and at tight damage it
 is barely better than the plain model with learned step sizes. The validation losses at the end of training show why:
@@ -330,8 +331,33 @@ the larger p: Δ_same (one window, ≤ 0.001) −0.060, −0.053 and −0.048 fo
 −0.076, −0.071). So, as at the character level, the unrelated term does not make the step better at matched damage, and
 the larger damage at the trained step sizes only means that halves learns larger step sizes. What the runs do show is
 that the benefit grows with the share of windows that train with their own group's step. In halves that share is half
-the windows, against all of them in two-pass (the cross term). Runs pending: the reading windows' loss weighted 2 and 4
-times (`--onepass_w_read`) at 384 × 6, and halves with G = 8 at 768 × 12.
+the windows, against all of them in two-pass (the cross term).
+
+But two-pass without its unrelated term (`--w_unrel 0`, keys_file_mixG_nounrel_s1) gets −0.062 for one window and
+−0.086 for four (with it: −0.074 and −0.113), the same as halves (−0.060 and −0.082). So halves matches the two-pass
+objective without the unrelated term, and the remaining gap is the unrelated term. In two-pass that term is an extra
+forward pass of every window, on top of the cross term. In halves it can only replace reading windows that would have
+read their own group's step, which costs more than it gives. Weighting the reading windows' loss more
+(`--onepass_w_read` 2 and 4) trades base loss for benefit, as step dropout did: base loss 1.951, 1.968, 1.999 and
+Δ_same −0.060, −0.064, −0.067 (four windows −0.082, −0.091, −0.095) for weights 1, 2, 4, so the loss after the step gets
+worse (1.891, 1.905, 1.932). Two more ways to add the unrelated term to halves did not recover the two-pass benefit
+at 384 × 6:
+- half of the groups reading another group's step, with the reading loss weighted 2 times (the three terms then have
+  the weights of two-pass, on half as many windows each): base loss 1.962, Δ_same −0.055 (four windows −0.085).
+- `--onepass_unrel_pass`, which runs the reading windows a second time with another group's step, so that the
+  unrelated term comes on top, as in two-pass (about 1.5 passes instead of 3; checked in float64): base loss 1.956,
+  Δ_same −0.062 (four windows −0.089), at 1.5 times the cost of halves.
+
+So the unrelated term helps two-pass (−0.062 to −0.074) much more than it helps halves (−0.060 to −0.062). Why is not
+clear. Two-pass's steps are made of more windows (G − 1 group-mates, and all G windows of the unrelated group, against
+G/2 in halves), and two-pass uses the `keys` gradient: through it, the unrelated windows' losses also train the windows
+that make the step, so the step itself can become more selective. With the first-order gradient of halves, the
+unrelated loss only trains the reading side. Pending: two-pass with the first-order gradient (firstorder_file_mixG_s1),
+halves with the unrelated pass and `--onepass_keys` (onepass_halves_attnform_keys_unrelpass_file_mixG_s1),
+`--onepass_unrel_pass` at 768 × 12, and two-pass without the unrelated term at 768 × 12 (w768_keys_file_mixG_nounrel_s1).
+
+With G = 8 at 768 × 12, halves's step doubles (−0.075 against −0.038) and is more useful than the two-pass step with
+mixed group sizes (−0.057), but the batches of 8 files cost 0.064 of base loss, so the loss after the step is worse.
 
 **Several steps on the same window at deployment** (`multistep.py`, question 8 of the analyses file). The best Δ_same
 with up to 32 steps, against one step (one window, Δ_unrel ≤ 0.005): two-pass −0.112 → −0.136 (+21%), halves −0.097 →
