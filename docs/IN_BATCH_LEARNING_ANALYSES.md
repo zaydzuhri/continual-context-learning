@@ -196,6 +196,10 @@ Status: the float64 tests pass with plastic attention (1 and 2 plastic blocks), 
 evaluates. With all 6 blocks, a step takes 0.22 s with the attention projections and 0.15 s without them (A100, mixed
 group sizes), and 19 GB. All four runs are submitted.
 
+The plain controls are done (matched damage, n_A = 4): with learned step sizes for all 42 matrices, −0.072 at 24k
+(−0.052 for the top 3 MLPs) and −0.061 at 48k (−0.062 for all 6 MLPs, −0.042 for the top 3 MLPs). So for the plain
+48k model, the attention projections add nothing beyond the 6 MLPs. The two keys runs are still running.
+
 ## Ideas not run yet
 
 - One forward and one backward pass per step: order the data so that consecutive batches contain windows of the same
