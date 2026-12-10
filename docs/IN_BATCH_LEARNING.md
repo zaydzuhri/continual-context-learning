@@ -253,6 +253,23 @@ reason is that every pair of group-mates appears twice in the sum, once with eac
 both windows of the pair. The `keys` option lies in between. The options differ in more than strength only when the step
 changes the loss by a lot, where the higher-order terms of the expansion matter.
 
+**Why `keys` is the default.** By the result above, the extra gradient paths of `exact` mostly make the same push
+toward aligned gradients stronger. That alone is not worth the cost of second derivatives. What `exact` adds beyond
+strength goes through the values $D_j$. A value is the error signal at a plastic matrix's output, and it is produced by
+a backward pass through the layers above the matrix and through the output layer. Following the training gradient into
+the values trains those layers to make error signals that are useful as stored content. The forward pass never uses
+these error signals, so this is a second job for those layers, on top of making predictions, and the two jobs can
+compete. This is the likely reason that `exact` gives a slightly worse model before any step.
+
+The keys work differently. A matrix's input $u$ is used as a key when a window writes a step, as a query when a window
+reads one, and by the forward pass to make predictions. When the training gradient shapes $u$ so that related text gives
+similar inputs, the same change helps writing and reading, and it only changes quantities that the forward pass uses
+anyway.
+
+In runs on the same batches, `exact` gave the same gain from the step as `keys`, a slightly worse model before the step,
+and about twice the cost per training step (see [IN_BATCH_LEARNING_ANALYSES.md](IN_BATCH_LEARNING_ANALYSES.md),
+question 6). So `keys` is the default.
+
 With the `exact` option there is a possible exploit. The model could add the same component to every output gradient
 $\delta_{j,t}$, whatever the window. The sum over group-mates would then turn that component into an extra shift whose
 size grows with $G$, unrelated to the content of the group-mates. To detect this, we track the cosine similarity
