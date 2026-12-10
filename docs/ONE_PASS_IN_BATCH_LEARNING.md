@@ -317,6 +317,12 @@ smaller `pycode_tok` data, so part of that base-loss difference is the data.)
 | two-pass `keys` (w768_keys_file_mixG_s1) | 1.778 | −0.057 | −0.091 | −0.086 | 1.721 | 2.5 |
 | one pass, halves, attention form (w768_onepass_halves_attnform_file_mixG_s1) | 1.781 | −0.038 | −0.072 | −0.054 | 1.743 | 1.09 |
 | one pass, halves, attention form, G = 8 (w768_onepass_halves_attnform_file_G8_s1) | 1.845 | −0.075 | −0.126 | −0.109 | 1.770 | 1.16 |
+| halves, attention form, unrelated pass (w768_onepass_halves_attnform_unrelpass_file_mixG_s1) | 1.792 | −0.055 | −0.085 | −0.085 | 1.737 | about 1.5 |
+| two-pass `keys` without the unrelated term (w768_keys_file_mixG_nounrel_s1) | 1.778 | −0.047 | −0.074 | −0.074 | 1.731 | about 1.9 |
+| halves, attention form, unrelated pass, `--onepass_keys` (w768_onepass_halves_attnform_keys_unrelpass_file_mixG_s1) | 1.794 | −0.045 | −0.073 | −0.064 | 1.749 | about 1.5 |
+
+(The step times of the last two rows are from the full runs: 0.148 and 0.193 s/step, against 0.110 for halves and 0.249
+for two-pass.)
 
 At this size halves keeps only 67% of the two-pass benefit at Δ_unrel ≤ 0.001 (79% at ≤ 0.005), and at tight damage it
 is barely better than the plain model with learned step sizes. The validation losses at the end of training show why:
@@ -335,7 +341,8 @@ the windows, against all of them in two-pass (the cross term).
 
 But two-pass without its unrelated term (`--w_unrel 0`, keys_file_mixG_nounrel_s1) gets −0.062 for one window and
 −0.086 for four (with it: −0.074 and −0.113), the same as halves (−0.060 and −0.082). So halves matches the two-pass
-objective without the unrelated term, and the remaining gap is the unrelated term. In two-pass that term is an extra
+objective without the unrelated term, and at 384 × 6 the remaining gap is the unrelated term (at 768 × 12, about half
+of it, see below). In two-pass that term is an extra
 forward pass of every window, on top of the cross term. In halves it can only replace reading windows that would have
 read their own group's step, which costs more than it gives. Weighting the reading windows' loss more
 (`--onepass_w_read` 2 and 4) trades base loss for benefit, as step dropout did: base loss 1.951, 1.968, 1.999 and
@@ -378,8 +385,23 @@ So the keys option alone does nothing for halves, and the unrelated term alone d
 about 0.007 for one window and 0.02 for four: the unrelated term helps once its gradient also reaches the windows that
 make the step. In one pass (the unrelated term replacing half of the reading groups), the gain is smaller (−0.063 and
 −0.092). In every variant that gains, the base loss is about 0.01 worse, so the loss after the step stays about the
-same as plain halves (1.89). Pending: the unrelated pass with and without keys at 768 × 12, and two-pass without the
-unrelated term at 768 × 12.
+same as plain halves (1.89).
+
+At 768 × 12 the unrelated pass helps much more (table above): without keys, it raises halves from 67% to 96% of the
+two-pass benefit for one window (−0.055 against −0.057) and to the same benefit for four windows (−0.085 against
+−0.086). Its base loss is 0.011 worse than halves, so the loss after the step improves by 0.006 (1.737 against 1.743;
+two-pass 1.721). At the trained step sizes, it cuts the step's damage to unrelated text from +0.089 to +0.031 (two-pass
++0.012), so it does what the unrelated term is for. The 384 × 6 model's halves step was already selective (it kept
+75–92% of the two-pass benefit without the term), which may be why the term added little there. One seed.
+
+Two-pass without the unrelated term at 768 × 12 gets −0.047 for one window and −0.074 for four. So at this size the
+unrelated term explains about half of the gap between halves and two-pass (−0.038, −0.047, −0.057), unlike at 384 × 6,
+where it explained all of it. The term also helps halves more than two-pass at this size (+0.017 against +0.010), the
+opposite of 384 × 6 (+0.002 against +0.012). At the trained step sizes, two-pass's step damages unrelated text by
++0.058 without the term and +0.012 with it. The unrelated pass with `--onepass_keys` is worse at 768 × 12 than without
+it (−0.045 against −0.055 for one window), although it was better at 384 × 6 (−0.067 against −0.062). So the keys
+option is not reliably useful for one pass, and the unrelated pass without it is the best one-pass variant at 768 × 12.
+All of these are one seed.
 
 With G = 8 at 768 × 12, halves's step doubles (−0.075 against −0.038) and is more useful than the two-pass step with
 mixed group sizes (−0.057), but the batches of 8 files cost 0.064 of base loss, so the loss after the step is worse.

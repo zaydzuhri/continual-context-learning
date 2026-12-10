@@ -439,8 +439,14 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
   +0.017 and +0.048, Δ_same −0.064 and −0.067). Adding the unrelated term to halves helps little: with two-pass's term
   weights −0.055, with a second pass of the reading windows on another group's step (1.5 passes) −0.062 (four windows
   −0.089 against −0.082). Runs: onepass_halves_attnform_unrel0.5_wread2_file_mixG_s1 and
-  onepass_halves_attnform_unrelpass_file_mixG_s1. Pending: w768_onepass_halves_attnform_unrelpass_file_mixG_s1, and
-  two-pass without the unrelated term at 768 (w768_keys_file_mixG_nounrel_s1).
+  onepass_halves_attnform_unrelpass_file_mixG_s1. At 768 × 12 the unrelated pass helps much more
+  (w768_onepass_halves_attnform_unrelpass_file_mixG_s1): Δ_same −0.055 for one window and −0.085 for four, against
+  −0.038 and −0.054 for halves and −0.057 and −0.086 for two-pass, with a base loss of 1.792 (halves 1.781, two-pass
+  1.778). At the trained step sizes, the step's damage to unrelated text falls from +0.089 (halves) to +0.031 (two-pass:
+  +0.012). Two-pass without the unrelated term at 768 (w768_keys_file_mixG_nounrel_s1) gets −0.047 and −0.074, so at
+  768 the unrelated term explains about half of the gap between halves and two-pass (at 384, all of it). The unrelated
+  pass with keys at 768 (w768_onepass_halves_attnform_keys_unrelpass_file_mixG_s1) gets −0.045 and −0.064, worse than
+  without keys (at 384 it was better), so keys is not reliably useful for one pass. All one seed.
 - Larger model (768 wide, 12 layers, 24k steps on the 1B-token data): w768_plain_s1, w768_keys_file_mixG_s1 (two-pass),
   w768_onepass_halves_attnform_file_mixG_s1.
 
