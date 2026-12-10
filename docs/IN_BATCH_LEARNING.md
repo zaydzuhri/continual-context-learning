@@ -227,8 +227,22 @@ For the unrelated term, every window of group $k$ uses the same matrix $W - \eta
 
 The loss $L$ depends on $\theta$ in two ways. It depends on $\theta$ directly, through the forward passes. It also depends
 on $\theta$ through the step, because the keys $U_j$ and the values $D_j$ are themselves computed from $\theta$ in pass 1.
-How much of the second dependence the training gradient follows is a choice, with three options. For one window that
-reads the step of one group-mate, they differ in which parts of that step the training gradient reaches:
+How much of the second dependence the training gradient follows is a choice, with three options. They can be written
+with a stop-gradient $\mathrm{sg}(\cdot)$, which returns its argument unchanged in the forward pass and passes no
+gradient back through it. In pass 2, the stepped matrix (section 6) is
+
+- `exact`: $W_m - \eta_m \, c_{A_i} \sum_{j \in A_i} D_{m,j}^\top U_{m,j}$, with no stop-gradient;
+- `keys`: $W_m - \eta_m \, c_{A_i} \sum_{j \in A_i} \mathrm{sg}(D_{m,j})^\top U_{m,j}$;
+- `first_order`: $W_m - \eta_m \, c_{A_i} \sum_{j \in A_i} \mathrm{sg}\left(D_{m,j}^\top U_{m,j}\right)$, a stop-gradient
+  on the whole weight gradient.
+
+In all three, $W_m$ and $\eta_m$ get their gradients as usual. A stop-gradient on $D_{m,j}$ cuts every path through it:
+through the layers above the matrix and the output layer, which produce it in the backward pass, and through its
+dependence on the activations of the layers below. In the linear attention view of section 7, `keys` passes the
+gradient through the query and the keys and treats the values as constants, which is where its name comes from.
+
+For one window that reads the step of one group-mate, the options differ in which parts of that step the training
+gradient reaches:
 
 | Option | Keys $U_j$ | Values $D_j$ | What the model can learn |
 |---|---|---|---|
