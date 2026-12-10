@@ -7,7 +7,7 @@
 # after the step, exactly, for any depth (every changed matrix is changed by a quantity computed at theta, like SGD does)
 import torch
 from torch.nn import functional as F
-from .model import seq_losses, Step, GroupStep
+from .model import seq_losses, Step, GroupStep, GroupWeights
 
 GRAD_MODES = ('first_order', 'keys', 'exact')
 # how pass 2 applies the step (all three give the same numbers):
@@ -118,6 +118,103 @@ def inbatch_loss(model, x, y, G, grad_mode='keys', norm='sum', w_plain=1.0, w_cr
     if return_logits:
         return loss, terms, {k: model.lm_head(h) for k, h in hs.items()}
     return loss, terms
+
+
+def onepass_loss(model, x, y, G, rounds=None, keys=False, p_unrel=0.0, carry=None):
+    """ one-pass in-batch learning (docs/ONE_PASS_IN_BATCH_LEARNING.md). x, y (B, T), B = K G, sequence b in group b // G
+    (the same batches as inbatch_loss). the windows of every group are split into `rounds` consecutive parts (default G:
+    one window per round), run one round after another like the micro-batches of gradient accumulation: round p has its
+    part of every group, and runs with the weights W - eta (the summed gradients of the group's windows of the earlier
+    rounds). each window's gradient comes from its own backward pass, at the weights its round ran with. the first round
+    runs with the model's own weights. with rounds = 2: the first half of every group writes a step (at the model's own
+    weights, like the deployment step) and the second half reads it. one forward and one backward pass per window, all at
+    the same parameters (the optimizer steps after the whole batch). the steps are constants for the training gradient
+    (first_order).
+    keys: the step's part of the input gradients counted twice (the keys option, in expectation over the window order).
+    p_unrel: the probability that a group's first round runs with the step of a group of the previous batch (an
+    unrelated file) instead of no step. carry: a dict that keeps the groups' steps for the next batch (needed for p_unrel).
+    calls backward itself: the parameters' .grad add up over the rounds (zero them before). returns (the mean loss over
+    all windows, terms) with floats: 'first' the mean loss of the first round's windows that ran without a step, 'unrel'
+    of those that ran with an unrelated step, 'later' of the other windows """
+    B = x.shape[0]
+    K = B // G
+    R = G if rounds is None else min(rounds, G)
+    bounds = [p * G // R for p in range(R + 1)]
+    xs, ys = x.view(K, G, -1), y.view(K, G, -1)
+    Ws = flat(model.plastic_weights())
+    n = len(model.matrices)
+    S = None # per plastic matrix: (K, out, in), the summed gradients of every group's windows so far
+    unrel = torch.zeros(K, dtype=torch.bool, device=x.device)
+    prev = carry.get('S') if (p_unrel > 0 and carry is not None) else None
+    if prev is not None:
+        # the first round: the step of group k (mod its K) of the previous batch, with probability p_unrel, else none
+        unrel = torch.rand(K, device=x.device) < p_unrel
+        S = [s[torch.arange(K, device=x.device) % s.shape[0]] * unrel.to(s.dtype)[:, None, None] for s in prev]
+    sums = {'first': 0.0, 'unrel': 0.0, 'later': 0.0}
+    for p in range(R):
+        Gp = bounds[p + 1] - bounds[p]
+        xp = xs[:, bounds[p]:bounds[p + 1]].reshape(K * Gp, -1) # (group by group: one set of weights per group)
+        yp = ys[:, bounds[p]:bounds[p + 1]].reshape(K * Gp, -1)
+        eta = model.eta().flatten() # (again every round: each round's backward frees its graph)
+        sink = {}
+        W = per_block([GroupWeights(w, eta[m], None if S is None else S[m], K, sink, m, 2.0 if keys else 1.0)
+                       for m, w in enumerate(Ws)], n)
+        l = model.losses(model(xp, W=W, hidden=True), yp) # (K Gp,)
+        (l.sum() / B).backward()
+        # every group's summed gradient of every matrix over the round's windows (of their own losses l_j): (K, out, in)
+        g = [sink[m] * B for m in range(len(Ws))]
+        S = g if (S is None or p == 0) else [s + gj for s, gj in zip(S, g)] # (round 0: an unrelated step isn't kept)
+        if p == 0:
+            u = unrel.repeat_interleave(Gp)
+            sums['unrel'] += l[u].sum().item()
+            sums['first'] += l[~u].sum().item()
+        else:
+            sums['later'] += l.sum().item()
+    if carry is not None:
+        carry['S'] = S
+    n_unrel = int(unrel.sum()) * bounds[1]
+    terms = {'first': sums['first'] / max(K * bounds[1] - n_unrel, 1)}
+    if n_unrel:
+        terms['unrel'] = sums['unrel'] / n_unrel
+    if R > 1:
+        terms['later'] = sums['later'] / (K * (G - bounds[1]))
+    return sum(sums.values()) / B, terms
+
+
+def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0):
+    """ one-pass in-batch learning across training steps (docs/ONE_PASS_IN_BATCH_LEARNING.md, data.StreamSampler). every
+    row b of the batch is a stream of windows: the windows of one group (one file), one per training step, then the next
+    group. row b runs with the weights W - eta S_b, S_b the summed gradients of the row's earlier windows of its group,
+    each taken in its own backward pass in an earlier training step (so with older parameters). a row whose window starts
+    a new group runs with no step, or with probability p_unrel with the previous group's S_b (an unrelated step). one
+    forward and one backward pass per window. state: a dict that keeps the S_b between training steps. calls backward
+    itself, returns (the mean loss, terms) like onepass_loss """
+    B = x.shape[0]
+    eta = model.eta().flatten()
+    Ws = flat(model.plastic_weights())
+    n = len(model.matrices)
+    S = state.get('S')
+    unrel = torch.zeros(B, dtype=torch.bool, device=x.device)
+    if S is not None:
+        unrel = first & (torch.rand(B, device=x.device) < p_unrel)
+        keep = (~first | unrel).to(S[0].dtype)[:, None, None]
+        S = [s * keep for s in S]
+    sink = {}
+    W = per_block([GroupWeights(w, eta[m], None if S is None else S[m], B, sink, m, 2.0 if keys else 1.0)
+                   for m, w in enumerate(Ws)], n)
+    l = model.losses(model(x, W=W, hidden=True), y) # (B,)
+    l.mean().backward()
+    g = [sink[m] * B for m in range(len(Ws))] # every row's gradient of its own loss, (B, out, in)
+    # the next step's S: the row's group so far (a row that started a group starts its sum here)
+    new = (~first).to(g[0].dtype)[:, None, None]
+    state['S'] = g if S is None else [s * new + gj for s, gj in zip(S, g)]
+    plain = first & ~unrel
+    terms = {'first': l[plain].mean().item() if plain.any() else float('nan')}
+    if unrel.any():
+        terms['unrel'] = l[unrel].mean().item()
+    if (~first).any():
+        terms['later'] = l[~first].mean().item()
+    return l.mean().item(), terms
 
 
 @torch.no_grad()

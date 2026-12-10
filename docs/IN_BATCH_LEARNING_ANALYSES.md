@@ -216,6 +216,69 @@ down projection of block 4 (5.4), as in the other runs. Step sizes of different 
 A step takes 0.22 s and 19 GB (top 3 MLPs: 0.14 s, 12.5 GB). At 24k there is no keys run with all 6 MLPs and no
 attention, so the 24k run cannot separate the attention projections from the extra blocks; the 48k run can.
 
+### 8. What happens with several SGD steps on the same text at test time?
+
+The models are trained for one step. At deployment one may want to step on a text until it is learned. `inbatch/multistep.py`
+takes K = 1, 2, 4, ..., 32 plain SGD steps on the same write windows (each at the weights the previous steps reached,
+the same rule as the one-step evaluation), with a per-step size of m times the trained step sizes
+(m = 1/16, 1/8, 1/4, 1/2, 1), on the same files and windows as the one-step evaluation (report files). After every K it
+measures the change in loss on the write windows themselves (Δ_write, how well the text is memorized), Δ_same, Δ_ident
+and Δ_unrel. Summary: `python -m inbatch.summarize_multistep --runs <names>`. In the terms of the knowledge-editing
+literature, Δ_write is reliability (efficacy), Δ_same and Δ_ident are generalization, Δ_unrel is locality.
+
+Matched damage, n_A = 1 (one window), report files. "1 step" is the best single step (the one-step evaluation's finer
+grid), "≤ 32 steps" the best over every per-step size and K:
+
+| Model | Δ_same, 1 step, Δ_unrel ≤ 0.001 | ≤ 32 steps | 1 step, Δ_unrel ≤ 0.005 | ≤ 32 steps |
+|---|---|---|---|---|
+| plain, one step size (24k) | −0.001 | −0.003 | −0.001 | −0.010 |
+| plain, learned step sizes, top 3 MLPs (24k) | −0.035 | −0.041 | −0.047 | −0.074 |
+| keys_file_mixG, top 3 MLPs (24k) | −0.071 | −0.075 | −0.112 | −0.136 |
+| plain, learned step sizes, 42 matrices (24k) | −0.044 | −0.053 | −0.052 | −0.091 |
+| keys_file_mixG_allblocks_attn (24k) | −0.080 | −0.082 | −0.121 | −0.144 |
+| plain, learned step sizes, all 6 MLPs (48k) | −0.039 | −0.047 | −0.047 | −0.080 |
+| keys_file_mixG_allblocks (48k) | −0.085 | −0.089 | −0.121 | −0.140 |
+| keys_file_G8 (48k) | −0.099 | −0.106 | −0.141 | −0.156 |
+| exact_file_G8 (48k) | −0.104 | −0.111 | −0.151 | −0.164 |
+
+What we see:
+- Several steps on the same window help, but little at tight damage: 3–7% for the in-batch models and 10–22% for the
+  plain models with learned step sizes at Δ_unrel ≤ 0.001. At Δ_unrel ≤ 0.005 the gain is 9–21% for the in-batch models
+  and 44–75% for those plain models.
+- The in-batch models stay ahead with several steps. Against the plain model with learned step sizes on the same
+  matrices, at Δ_unrel ≤ 0.001: 1.8 times (top 3 MLPs, 24k), 1.5 times (42 matrices, 24k), 2.8 times (top 3 MLPs, 48k)
+  and 1.9 times (all 6 MLPs, 48k), against 2.0, 1.8, 3.0 and 2.2 times with one step. So the training for one step
+  carries over to several steps, as MAML found (Finn et al. 2017: a model meta-trained with one step "continues to
+  improve with additional gradient steps").
+- With n_A = 1, the 24k model with plastic attention gets −0.080, against −0.071 for the top 3 MLPs. (At n_A = 4 they
+  are the same, question 7.)
+- Memorizing the text is not the same as learning from it. At half the trained step size (keys, top 3 MLPs, 24k), the
+  write window's loss falls from 1.93 by 0.58, 0.92, 1.32, 1.66, 1.83, 1.89 after 1, 2, 4, 8, 16, 32 steps, so it is
+  almost memorized after 16 steps. Δ_same is best after 8 steps (−0.154) and then gets worse (−0.133 after 32), while
+  the damage keeps growing (+0.0006, +0.0017, +0.0044, +0.0093, +0.0161, +0.0237).
+- The in-batch models' steps are more selective: they memorize more per unit of damage. Within Δ_unrel ≤ 0.005, keys
+  lowers the write window's loss by 1.33 (top 3 MLPs, 24k) and 1.37 (all 6 MLPs, 48k), the plain models with learned step
+  sizes on the same matrices by 0.60 and 0.69.
+  After 32 steps at half the trained step size, the damage is +0.024 for keys (top 3, 24k) and +0.082 for the plain model
+  with learned step sizes, although keys memorized more.
+
+Why several steps help little at tight damage (to second order in the step size). K steps of size η on the write loss
+$L_w$ give
+
+$$\theta_K = \theta - K\eta\, g_w + \tfrac{1}{2} K(K-1)\, \eta^2 H_w g_w + O(\eta^3),$$
+
+while one step of size $K\eta$ gives $\theta - K\eta\, g_w$. So to first order, K steps of size η are the same as one
+step of size Kη. Their effect on other text is $-K\eta \langle g_r, g_w \rangle$ to first order, which is the inner
+product that in-batch training increases. That is why the training for one step carries over. The steps differ in the
+second term. It pulls the weights back along the directions in which the write loss curves up most, where a single large
+step overshoots. Overshooting is a large part of the damage. So several smaller steps give about the same first-order
+gain with less damage, and they matter more when more damage is allowed, as seen above. Training with one step never
+practices a step taken after another step on the same text. One-pass training in order (question 9) does practice a
+sequence of steps, one per window.
+
+Not done yet: the same with a step size that shrinks over the steps (MAML's RL experiments halved it after the first
+step), and with Adam-like normalized steps (dynamic evaluation, Krause et al. 2018).
+
 ## Ideas not run yet
 
 - One forward and one backward pass per step: order the data so that consecutive batches contain windows of the same

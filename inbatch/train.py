@@ -14,20 +14,31 @@ import dataclasses
 import torch
 import wandb
 from architecture.config import ModelConfig
-from .data import FileData, GroupSampler
+from .data import FileData, GroupSampler, StreamSampler
 from .model import InBatchLM, seq_losses
-from .objective import inbatch_loss, GRAD_MODES, FORMS
+from .objective import inbatch_loss, onepass_loss, stream_loss, GRAD_MODES, FORMS
 from .evaluate import run_all
 
 SCRATCH = os.environ.get('SCRATCH', '.')
 p = argparse.ArgumentParser()
 # the objective
-p.add_argument('--objective', default='inbatch', choices=['inbatch', 'plain'])
+p.add_argument('--objective', default='inbatch', choices=['inbatch', 'plain', 'onepass'],
+               help='onepass: the windows of each group one after another, one forward and backward pass each '
+               '(objective.onepass_loss)')
 p.add_argument('--group_by', default='file', choices=['file', 'random', 'package'])
 p.add_argument('--G_choices', default='1,2,4,8', help='group size, drawn every step')
 p.add_argument('--grad_mode', default='keys', choices=GRAD_MODES)
 p.add_argument('--norm', default='sum', choices=['sum', 'mean'])
 p.add_argument('--form', default='chunkwise', choices=FORMS, help='how pass 2 applies the step (objective.FORMS)')
+p.add_argument('--stream', action='store_true', help='batches of streams (data.StreamSampler): every row gives the '
+               'windows of one group, one per training step. with onepass: the steps carried across training steps '
+               '(objective.stream_loss); with plain: the plain loss on the same batches')
+p.add_argument('--onepass_rounds', type=int, default=None, help='onepass (within a training step): the rounds per '
+               'group (default G: one window per round; 2: the first half of the group writes, the second half reads)')
+p.add_argument('--onepass_keys', action='store_true', help="onepass: the keys option (the step's part of the input "
+               'gradients counted twice)')
+p.add_argument('--onepass_unrel', type=float, default=0.0, help="onepass: the probability that a group's first window "
+               'runs with the step of a group of the previous batch')
 p.add_argument('--w_plain', type=float, default=1.0)
 p.add_argument('--w_cross', type=float, default=1.0)
 p.add_argument('--w_unrel', type=float, default=1.0)
@@ -87,7 +98,11 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 fd = FileData(args.data_dir, args.data_name)
 G_choices = [int(g) for g in args.G_choices.split(',')]
-sampler = GroupSampler(fd, 'train', args.seq_len, args.batch_size, args.group_by, G_choices, seed=args.seed, device=device)
+if args.stream:
+    assert args.objective in ('plain', 'onepass')
+    sampler = StreamSampler(fd, 'train', args.seq_len, args.batch_size, G_choices, seed=args.seed, device=device)
+else:
+    sampler = GroupSampler(fd, 'train', args.seq_len, args.batch_size, args.group_by, G_choices, seed=args.seed, device=device)
 # validation: fixed batches of 8 groups of 4 windows from the tune files (same file), for all models
 val_sampler = GroupSampler(fd, 'tune', args.seq_len, args.batch_size, 'file', [4], seed=999, device=device)
 val_batches = [val_sampler.get() for _ in range(args.val_batches)]
@@ -97,7 +112,7 @@ config = ModelConfig(vocab_size=fd.vocab_size, seq_len=args.seq_len, embed_size=
                      layer_num=args.layer_num, hidden_mult=args.hidden_mult)
 model = InBatchLM(config, plastic_blocks=args.plastic_blocks, eta_init=args.eta_init,
                   plastic_attention=args.plastic_attention).to(device)
-learn_eta = args.objective == 'inbatch' and not args.no_eta_learn
+learn_eta = args.objective in ('inbatch', 'onepass') and not args.no_eta_learn
 model.log_eta.requires_grad_(learn_eta)
 if args.init:
     state = torch.load(args.init, map_location=device)
@@ -162,7 +177,14 @@ wandb.init(project=args.wandb_project, name=re.sub(r'-\d+$', '', args.run_name),
            config={**vars(args), 'model': dataclasses.asdict(config), 'n_params': n_params,
                    'slurm_job_id': os.environ.get('SLURM_JOB_ID'), 'code_dir': os.getcwd()})
 
+carry = {} # (onepass: the previous batch's steps, for --onepass_unrel)
 def objective(x, y, G, stats=False):
+    # (the loss to backpropagate, terms). onepass backpropagates itself and returns the loss as a float
+    if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group)
+        return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel)
+    if args.objective == 'onepass':
+        return onepass_loss(model, x, y, G, rounds=args.onepass_rounds, keys=args.onepass_keys,
+                            p_unrel=args.onepass_unrel, carry=carry)
     if args.objective == 'plain':
         loss = model.losses(model(x, hidden=True), y).mean()
         return loss, {'plain': loss.item()}
@@ -189,24 +211,27 @@ while step < args.steps:
         torch.cuda.synchronize()
     t0 = time.time()
     stats = step % args.log_interval == 0
+    optimizer.zero_grad(set_to_none=True)
     with amp():
         loss, terms = objective(x, y, G, stats=stats)
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
+    if torch.is_tensor(loss):
+        loss.backward()
+        loss = loss.item()
     grad_norm = torch.nn.utils.clip_grad_norm_([p for g in optimizer.param_groups for p in g['params']], args.clip)
     optimizer.step()
     scheduler.step()
     if device.type == 'cuda':
         torch.cuda.synchronize()
     step_times.append(time.time() - t0)
-    log = {'train/loss': loss.item(), 'train/G': G, 'train/grad_norm': grad_norm.item(), 'train/lr': scheduler.get_last_lr()[0],
-           'perf/step_time': step_times[-1]}
+    # (stream: train/G is the share of the rows whose window starts a group)
+    log = {'train/loss': loss, 'train/G': G if not args.stream else G.float().mean().item(), 'train/grad_norm': grad_norm.item(),
+           'train/lr': scheduler.get_last_lr()[0], 'perf/step_time': step_times[-1]}
     for k, v in terms.items():
         log[f'train/{k}'] = v
     if 'cross' in terms and G > 1:
         log['train/benefit'] = terms['plain'] - terms['cross'] # what the update from the group-mates gains
         log[f'train/benefit_G{G}'] = log['train/benefit']
-    if 'unrel' in terms:
+    if 'unrel' in terms and 'plain' in terms:
         log['train/damage'] = terms['unrel'] - terms['plain'] # what an update from another group costs
     if stats:
         for (b, (_, m)), e in zip(((b, m) for b in model.plastic for m in model.matrices), model.eta().flatten().tolist()):
@@ -219,7 +244,7 @@ while step < args.steps:
             log[f'val/{k}'] = val
         log['val/benefit'] = v['plain'] - v['cross']
         log['val/damage'] = v['unrel'] - v['plain']
-        print(f"step {step}: loss {loss.item():.4f} (G {G}: {', '.join(f'{k} {t:.4f}' for k, t in terms.items())}), "
+        print(f"step {step}: loss {loss:.4f} ({log['train/G']:.3g} {'first' if args.stream else 'G'}: {', '.join(f'{k} {t:.4f}' for k, t in terms.items())}), "
               f"val plain {v['plain']:.4f} cross {v['cross']:.4f} unrel {v['unrel']:.4f}, {step_times[-1]:.3f}s/step", flush=True)
     wandb.log(log, step=step)
     step += 1

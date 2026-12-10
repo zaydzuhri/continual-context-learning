@@ -166,6 +166,61 @@ class GroupSampler:
         self.gen.set_state(s)
 
 
+class StreamSampler:
+    """ batches for one-pass in-batch learning across training steps (objective.stream_loss): every row of the batch is a
+    stream of windows. a row takes a group of G windows of one file (G drawn from G_choices, the file picked with
+    probability proportional to its length among the files with room for G windows, the windows placed like
+    GroupSampler's file groups, in random order), gives one window per training step, then takes the next group. the rows
+    are at different positions in their groups, and a batch has windows of B files. returns x, y (B, T) and first (B,)
+    bool: the row's window is the first of its group. (two runs with the same seed see the same batches) """
+    def __init__(self, fd, split, seq_len, batch_size, G_choices, seed, device='cpu'):
+        self.groups = GroupSampler(fd, split, seq_len, batch_size, 'file', G_choices, seed, device) # (for eligible())
+        self.fd, self.T, self.B, self.device = fd, seq_len, batch_size, device
+        self.G_choices = list(G_choices)
+        self.gen = torch.Generator().manual_seed(seed)
+        self.queues = [[] for _ in range(batch_size)]
+        self.pool = {}
+
+    def draw_file(self, G):
+        # files drawn in bulk (one multinomial over all files per 1024 draws)
+        pool = self.pool.setdefault(G, [])
+        if not pool:
+            files = self.groups.eligible(G)
+            pool.extend(files[torch.multinomial(self.fd.length[files].double(), 1024, replacement=True,
+                                                generator=self.gen)].tolist())
+        return pool.pop()
+
+    def new_group(self):
+        G = self.G_choices[torch.randint(len(self.G_choices), (1,), generator=self.gen).item()]
+        W = self.T + 1
+        while True:
+            f = self.draw_file(G)
+            starts = self.fd.start[f] + place_windows(G, self.fd.length[f].item(), W, self.gen)
+            w = self.fd.tokens[starts[:, None] + torch.arange(W)].long()
+            if G == 1 or not has_duplicates(w, G):
+                return starts.tolist()
+
+    def get(self):
+        starts, first = [], []
+        for q in self.queues:
+            first.append(not q)
+            if not q:
+                q.extend(self.new_group())
+            starts.append(q.pop(0))
+        idx = torch.tensor(starts)[:, None] + torch.arange(self.T + 1)
+        w = self.fd.tokens[idx].long()
+        return w[:, :-1].to(self.device), w[:, 1:].to(self.device), torch.tensor(first, device=self.device)
+
+    def state(self):
+        return {'gen': self.gen.get_state(), 'queues': [list(q) for q in self.queues],
+                'pool': {G: list(v) for G, v in self.pool.items()}}
+
+    def set_state(self, s):
+        self.gen.set_state(s['gen'])
+        self.queues = [list(q) for q in s['queues']]
+        self.pool = {G: list(v) for G, v in s['pool'].items()}
+
+
 def has_duplicates(w, G):
     g = w.view(-1, G, w.shape[1])
     same = (g[:, :, None] == g[:, None]).all(-1) # (K, G, G)

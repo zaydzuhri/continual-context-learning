@@ -132,14 +132,94 @@ def matmul(u, w):
         return u @ w.w.T - w.scale * attend(u, w)
     if isinstance(w, GroupStep):
         return group_step(u, w)
+    if isinstance(w, GroupWeights):
+        return GroupLinear.apply(u, w.w, w.scale, w.S, w.K, w.sink, w.m, w.f)
     if isinstance(w, tuple):
-        w0, dw = w
+        w0, dw = w[:2]
+        if len(w) > 2: # (w0, dw, f): the input gradient of the step's part times f (one-pass keys option)
+            return u @ w0.T - ScaledInputGrad.apply(u, dw, w[2])
         return u @ w0.T - matmul(u, dw)
     if w.dim() == 2:
         return u @ w.T
     n = w.shape[0]
     B, T, C = u.shape
     return (u.reshape(n, (B // n) * T, C) @ w.transpose(1, 2)).view(B, T, -1)
+
+
+class GroupWeights(NamedTuple):
+    """ one-pass in-batch learning's weights (objective.onepass_loss, stream_loss): group k of the B/K consecutive
+    sequences of the batch runs with w - scale S[k] (S None: w for all). the backward pass gives every group's own weight
+    gradient g_k (summed over its sequences and tokens) and writes it to sink[m]: the step for the windows that come later """
+    w: torch.Tensor           # (out, in)
+    scale: torch.Tensor       # scalar (eta of the matrix)
+    S: torch.Tensor           # (K, out, in) float32, or None
+    K: int                    # the number of groups
+    sink: dict                # g_k goes to sink[m], (K, out, in)
+    m: int                    # the matrix's index in the flat list of plastic matrices
+    f: float = 1.0            # the step's part of the input gradient times f (2: the keys option)
+
+
+class GroupLinear(torch.autograd.Function):
+    """ y = u (w - scale S_k)^T for group k (see GroupWeights), with one matmul per group. the backward pass computes every
+    group's weight gradient g_k once and uses it three times: the gradient of w is their sum, the gradient of scale is
+    -sum_k <S_k, g_k>, and g_k itself is the group's step for later windows (to the sink). so a plastic matrix costs three
+    matmuls, like a plain linear layer. the weights are rebuilt in the backward pass instead of kept """
+    @staticmethod
+    def weights(w, scale, S, dt):
+        return w.to(dt) if S is None else (w.to(S.dtype) - scale.to(S.dtype) * S).to(dt)
+
+    @staticmethod
+    @torch.amp.custom_fwd(device_type='cuda')
+    def forward(ctx, u, w, scale, S, K, sink, m, f):
+        dt = LinearAttention._dtype(u)
+        B, T, C = u.shape
+        Wk = GroupLinear.weights(w, scale, S, dt) # (out, in) or (K, out, in)
+        y = u.to(dt).reshape(K, (B // K) * T, C) @ Wk.transpose(-1, -2)
+        ctx.save_for_backward(u, w, scale, S)
+        ctx.K, ctx.sink, ctx.m, ctx.f = K, sink, m, f
+        return y.view(B, T, -1)
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type='cuda')
+    def backward(ctx, gy):
+        u, w, scale, S = ctx.saved_tensors
+        dt = LinearAttention._dtype(u)
+        B, T, C = u.shape
+        K = ctx.K
+        gr = gy.to(dt).reshape(K, (B // K) * T, -1)
+        g = gr.transpose(1, 2) @ u.to(dt).reshape(K, (B // K) * T, C) # (K, out, in): each group's gradient
+        g = g.to(torch.promote_types(g.dtype, torch.float32)) # (at least float32: it is summed into the step)
+        ctx.sink[ctx.m] = g
+        Wb = GroupLinear.weights(w, scale if ctx.f == 1 else scale * ctx.f, S, dt) # (keys: the step's part f times)
+        du = (gr @ Wb).view(B, T, C).to(u.dtype)
+        dscale = None if S is None else -(S * g).sum().to(scale.dtype)
+        return du, g.sum(0).to(w.dtype), dscale, None, None, None, None, None
+
+
+class ScaledInputGrad(torch.autograd.Function):
+    """ matmul(u, dw) with dw (n, out, in) (one per group of B/n consecutive sequences), whose gradient with respect to
+    u is multiplied by f (the gradient with respect to dw is the usual one). the keys option of one-pass in-batch
+    learning (objective.onepass_loss): f = 2 adds, to the gradient that reaches a window's queries through the step, the
+    same amount again for the gradient through its keys of the reverse pair """
+    @staticmethod
+    @torch.amp.custom_fwd(device_type='cuda')
+    def forward(ctx, u, dw, f):
+        dt = LinearAttention._dtype(u)
+        ctx.save_for_backward(u, dw)
+        ctx.f = f
+        return matmul(u.to(dt), dw.to(dt))
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type='cuda')
+    def backward(ctx, g):
+        u, dw = ctx.saved_tensors
+        dt = LinearAttention._dtype(u)
+        n = dw.shape[0]
+        B, T, C = u.shape
+        gr, ur = g.to(dt).reshape(n, (B // n) * T, -1), u.to(dt).reshape(n, (B // n) * T, C)
+        du = (ctx.f * (gr @ dw.to(dt))).view(B, T, C).to(u.dtype) if ctx.needs_input_grad[0] else None
+        ddw = (gr.transpose(1, 2) @ ur).to(dw.dtype) if ctx.needs_input_grad[1] else None
+        return du, ddw, None
 
 
 def rope(x, angles):
