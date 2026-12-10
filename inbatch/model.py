@@ -134,6 +134,8 @@ def matmul(u, w):
         return group_step(u, w)
     if isinstance(w, GroupWeights):
         return GroupLinear.apply(u, w.w, w.scale, w.S, w.K, w.sink, w.m, w.f)
+    if isinstance(w, GroupKV):
+        return GroupKVLinear.apply(u, w.w, w.scale, w.U, w.D, w.K, w.sink, w.m, w.f)
     if isinstance(w, tuple):
         w0, dw = w[:2]
         if len(w) > 2: # (w0, dw, f): the input gradient of the step's part times f (one-pass keys option)
@@ -194,6 +196,66 @@ class GroupLinear(torch.autograd.Function):
         du = (gr @ Wb).view(B, T, C).to(u.dtype)
         dscale = None if S is None else -(S * g).sum().to(scale.dtype)
         return du, g.sum(0).to(w.dtype), dscale, None, None, None, None, None
+
+
+class GroupKV(NamedTuple):
+    """ one-pass in-batch learning's weights in the attention form (objective.onepass_loss, form='attention'): group k of
+    the B/K consecutive sequences of the batch runs with w - scale D_k^T U_k, the step made of its group's earlier tokens
+    (U_k their inputs of this matrix, D_k the gradients of their windows' own losses with respect to its outputs), applied
+    as linear attention, without building any per-group weights. with a sink, the backward pass writes the round's own
+    (inputs, output gradients) per group to sink[m]: the keys and values for the windows that come later """
+    w: torch.Tensor           # (out, in)
+    scale: torch.Tensor       # scalar (eta of the matrix)
+    U: torch.Tensor           # (K, Tw, in) or None (no step)
+    D: torch.Tensor           # (K, Tw, out) or None
+    K: int                    # the number of groups
+    sink: dict                # None, or (u, gy) per group goes to sink[m]
+    m: int                    # the matrix's index in the flat list of plastic matrices
+    f: float = 1.0            # the step's part of the input gradient times f (2: the keys option)
+
+
+class GroupKVLinear(torch.autograd.Function):
+    """ y = u w^T - scale (u U_k^T) D_k for the sequences of group k (see GroupKV). the weight gradient is one matmul over
+    the whole batch, like a plain layer; the step adds two batched matmuls in the forward pass and two in the backward
+    pass, of size (tokens of the group's round) x (the group's earlier tokens) x (in + out). the gradient of scale is
+    -sum_k <D_k^T U_k, g_k> = -sum (u U^T) * (gy D^T), from the score matrices (the forward pass keeps u U^T). all in the
+    autocast dtype, with -scale folded into the scores (the small matrices) """
+    @staticmethod
+    @torch.amp.custom_fwd(device_type='cuda')
+    def forward(ctx, u, w, scale, U, D, K, sink, m, f):
+        dt = LinearAttention._dtype(u)
+        B, T, C = u.shape
+        uc = u.to(dt)
+        y = uc @ w.to(dt).T
+        a = None
+        if U is not None:
+            ur = uc.reshape(K, (B // K) * T, C)
+            a = ur @ U.to(dt).transpose(1, 2) # (K, Tr, Tw) scores
+            y = torch.baddbmm(y.view(K, (B // K) * T, -1), a * (-scale).to(dt), D.to(dt)).view(B, T, -1)
+        ctx.save_for_backward(u, w, scale, U, D, a)
+        ctx.K, ctx.sink, ctx.m, ctx.f = K, sink, m, f
+        return y
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type='cuda')
+    def backward(ctx, gy):
+        u, w, scale, U, D, a = ctx.saved_tensors
+        dt = LinearAttention._dtype(u)
+        B, T, C = u.shape
+        K = ctx.K
+        gc, uc = gy.to(dt), u.to(dt)
+        dw = gc.reshape(B * T, -1).T @ uc.reshape(B * T, C)
+        du = gc @ w.to(dt)
+        dscale = None
+        if U is not None:
+            gr = gc.reshape(K, (B // K) * T, -1)
+            b = gr @ D.to(dt).transpose(1, 2) # (K, Tr, Tw)
+            du = torch.baddbmm(du.view(K, (B // K) * T, C), b * (-scale * ctx.f).to(dt), U.to(dt)).view(B, T, C)
+            acc = torch.promote_types(dt, torch.float32)
+            dscale = -(a.to(acc) * b.to(acc)).sum().to(scale.dtype)
+        if ctx.sink is not None:
+            ctx.sink[ctx.m] = (uc.reshape(K, (B // K) * T, C), gc.reshape(K, (B // K) * T, -1))
+        return du.to(u.dtype), dw.to(w.dtype), dscale, None, None, None, None, None, None
 
 
 class ScaledInputGrad(torch.autograd.Function):

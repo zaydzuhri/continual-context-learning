@@ -8,7 +8,7 @@ import torch
 from torch.func import functional_call
 from architecture.config import ModelConfig
 from inbatch.model import InBatchLM, seq_losses, ScaledInputGrad, matmul
-from inbatch.objective import onepass_loss, stream_loss
+from inbatch.objective import onepass_loss, stream_loss, stream_staleness
 
 torch.set_default_dtype(torch.float64)
 torch.manual_seed(0)
@@ -65,17 +65,30 @@ for plastic_blocks, plastic_attention in ((1, False), (2, False), (1, True), (2,
         B = 2 * G
         x, y = torch.randint(V, (B, T)), torch.randint(V, (B, T))
         ref_loss, ref_grads = reference(model, x, y, G, rounds)
+        for form in ('copies', 'attention'):
+            model.zero_grad(set_to_none=True)
+            loss, terms = onepass_loss(model, x, y, G, rounds=rounds, form=form)
+            tag = f'{form}, blocks {plastic_blocks}, attention {plastic_attention}, G {G}, rounds {rounds}'
+            check(f'{tag}: loss', abs(loss - ref_loss), 1e-12)
+            err = max(((p.grad if p.grad is not None else torch.zeros_like(p)) - ref_grads[nm]).abs().max().item()
+                      for nm, p in model.named_parameters())
+            scale = max(g.abs().max().item() for g in ref_grads.values())
+            check(f'{tag}: parameter gradients (relative)', err / scale, 1e-10)
+            eta_grad = model.log_eta.grad if model.log_eta.grad is not None else torch.zeros_like(model.log_eta)
+            eta_err = (eta_grad - ref_grads['log_eta']).abs().max().item()
+            check(f'{tag}: log_eta gradient', eta_err, 1e-12)
+
+# the keys option: the same gradients in both forms
+model = make_model(2, True)
+for G, rounds in ((4, None), (4, 2)):
+    x, y = torch.randint(V, (2 * G, T)), torch.randint(V, (2 * G, T))
+    grads = {}
+    for form in ('copies', 'attention'):
         model.zero_grad(set_to_none=True)
-        loss, terms = onepass_loss(model, x, y, G, rounds=rounds)
-        tag = f'blocks {plastic_blocks}, attention {plastic_attention}, G {G}, rounds {rounds}'
-        check(f'{tag}: loss', abs(loss - ref_loss), 1e-12)
-        err = max(((p.grad if p.grad is not None else torch.zeros_like(p)) - ref_grads[nm]).abs().max().item()
-                  for nm, p in model.named_parameters())
-        scale = max(g.abs().max().item() for g in ref_grads.values())
-        check(f'{tag}: parameter gradients (relative)', err / scale, 1e-10)
-        eta_grad = model.log_eta.grad if model.log_eta.grad is not None else torch.zeros_like(model.log_eta)
-        eta_err = (eta_grad - ref_grads['log_eta']).abs().max().item()
-        check(f'{tag}: log_eta gradient', eta_err, 1e-12)
+        onepass_loss(model, x, y, G, rounds=rounds, keys=True, form=form)
+        grads[form] = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in model.parameters()]
+    err = max((a - b).abs().max().item() for a, b in zip(grads['copies'], grads['attention']))
+    check(f'keys, G {G}, rounds {rounds}: attention form = copies form', err, 1e-12)
 
 # the keys option's matmul: the usual gradient for dw, f times the usual one for u
 u, dw = torch.randn(6, 5, 4, requires_grad=True), torch.randn(3, 7, 4, requires_grad=True)
@@ -102,7 +115,7 @@ for plastic_blocks, plastic_attention in ((1, False), (2, True)):
     model = make_model(plastic_blocks, plastic_attention)
     params = dict(model.named_parameters())
     names = model.matrix_names()
-    state, S_ref = {}, [None, None]
+    state, S_ref, hist = {}, [None, None], []
     for t, first in enumerate(([True, True], [False, True], [False, False])):
         x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
         model.zero_grad(set_to_none=True)
@@ -125,5 +138,12 @@ for plastic_blocks, plastic_attention in ((1, False), (2, True)):
         err = max(((q.grad if q.grad is not None else torch.zeros_like(q)) -
                    (r if r is not None else torch.zeros_like(q))).abs().max().item() for q, r in zip(params.values(), ref))
         check(f'{tag}: parameter gradients', err, 1e-10)
+        hist.append((x, y, torch.tensor(first)))
+    # the staleness diagnostic at the same fixed parameters: the recomputed step is the carried one (row 0 continues
+    # a group that started 2 steps ago; the parameters did not change)
+    x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
+    st = stream_staleness(model, x, y, torch.tensor([False, True]), state, hist)
+    check(f'stream staleness, blocks {plastic_blocks}: recomputed step', st['stale/rel_diff'], 1e-10)
+    check(f'stream staleness, blocks {plastic_blocks}: loss', abs(st['stale/loss_carried'] - st['stale/loss_fresh']), 1e-12)
 
 print('ALL OK' if not failures else f'FAILED: {failures}')

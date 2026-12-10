@@ -216,6 +216,23 @@ down projection of block 4 (5.4), as in the other runs. Step sizes of different 
 A step takes 0.22 s and 19 GB (top 3 MLPs: 0.14 s, 12.5 GB). At 24k there is no keys run with all 6 MLPs and no
 attention, so the 24k run cannot separate the attention projections from the extra blocks; the 48k run can.
 
+keys_file_mixG_allblocks_attn_48k_s1 is done. Seed 1 on the same batches as the other 48k runs, report files:
+
+| Model (48k) | Base loss | Δ_same, n_A = 1, Δ_unrel ≤ 0.001 | n_A = 1, ≤ 0.005 | n_A = 4, ≤ 0.001 | n_A = 4, ≤ 0.005 | s/step |
+|---|---|---|---|---|---|---|
+| plain | 1.872 | −0.000 | −0.000 | −0.001 | −0.001 | 0.026 |
+| plain, learned step sizes, all 6 MLPs | 1.872 | −0.039 | −0.047 | −0.062 | −0.096 | |
+| plain, learned step sizes, 42 matrices | 1.872 | −0.038 | −0.046 | −0.061 | −0.094 | |
+| keys, top 3 MLPs | 1.873 | −0.082 | −0.117 | −0.127 | −0.199 | 0.090 |
+| keys, all 6 MLPs | 1.866 | −0.085 | −0.121 | −0.134 | −0.206 | 0.136 |
+| keys, all 6 blocks with attention | 1.872 | −0.085 | −0.125 | −0.131 | −0.207 | 0.215 |
+
+At 48k, making the attention projections plastic too gives the same benefit as the 6 MLPs alone (within ±0.004), and
+the base loss is 0.006 higher (1.872, the plain model's). So, as for the plain model, the attention projections add
+nothing measurable beyond the MLPs on this data, and they cost 1.6× the step time. They do not hurt either. Using all
+linear weights as the default is still fine if the reason is simplicity (one rule for every linear layer), but on this
+evidence the MLPs carry the effect.
+
 ### 8. What happens with several SGD steps on the same text at test time?
 
 The models are trained for one step. At deployment one may want to step on a text until it is learned. `inbatch/multistep.py`
@@ -276,8 +293,80 @@ gain with less damage, and they matter more when more damage is allowed, as seen
 practices a step taken after another step on the same text. One-pass training in order (question 9) does practice a
 sequence of steps, one per window.
 
+With several windows (n_A = 4), the steps can also be taken one window at a time, in order (`multistep.py
+--sequential`), which is the rule one-pass training in order uses. Δ_same at matched damage, report files:
+
+| Model | Δ_unrel ≤ 0.001: one step on the sum | one step per window | Δ_unrel ≤ 0.005: one step on the sum | one step per window | ≤ 8 passes, either rule |
+|---|---|---|---|---|---|
+| plain, learned step sizes, top 3 MLPs (24k) | −0.052 | −0.057 | −0.083 | −0.097 | −0.060 / −0.112 |
+| keys_file_mixG, top 3 MLPs (24k) | −0.110 | −0.111 | −0.182 | −0.192 | −0.114 / −0.219 |
+| plain, learned step sizes, all 6 MLPs (48k) | −0.062 | −0.068 | −0.096 | −0.110 | −0.070 / −0.129 |
+| keys_file_mixG_allblocks (48k) | −0.134 | −0.134 | −0.206 | −0.217 | −0.140 / −0.248 |
+
+("One step on the sum" is from the one-step evaluation's finer grid. The last column is the best over up to 8 passes
+over the 4 windows, which is about the same for both rules, at Δ_unrel ≤ 0.001 / ≤ 0.005.) One pass of one step per
+window is as good as one step on the sum at tight damage and better at looser damage, for the same reason as above: it
+is several smaller steps.
+
 Not done yet: the same with a step size that shrinks over the steps (MAML's RL experiments halved it after the first
 step), and with Adam-like normalized steps (dynamic evaluation, Krause et al. 2018).
+
+### 9. Can in-batch learning cost about as much as normal training?
+
+The method is in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH_LEARNING.md). Every window is run forward and
+backward once. Within a training step, the windows of each group are run in rounds, and a round runs with the step made
+of the gradients of the group's earlier rounds, which their own backward passes produced. Across training steps, every
+batch row is a stream of windows of one file, and the step is carried to the next training step.
+
+Step time on an A100, 60-step smoke runs (top 3 MLPs unless noted):
+
+| Objective | s/step | Times plain |
+|---|---|---|
+| plain | 0.026 | 1 |
+| two-pass keys | 0.088 | 3.4 |
+| one pass, halves (2 rounds) | 0.035 | 1.35 |
+| one pass, in order (one window per round) | 0.056 | 2.2 |
+| one pass, across training steps (stream) | 0.049 | 1.9 |
+| two-pass keys, all 6 blocks with attention (24k run) | 0.215 | |
+| one pass in order, all 6 blocks with attention | 0.117 | |
+
+The stream version is slower than its arithmetic: it keeps one copy of the plastic matrices per batch row (64), and is
+limited by memory traffic. The in-order version runs up to 8 small micro-batches per step on this small model.
+
+Runs (24k, seed 1). The within-step runs see the same batches as T_M0_plain_s1 and T_M1_file_s1 (two-pass keys):
+- onepass_file_mixG_s1: in order, first-order.
+- onepass_halves_file_mixG_s1: 2 rounds.
+- onepass_keys_file_mixG_s1: in order, with the keys option (the step's part of the input gradients counted twice).
+- onepass_unrel_file_mixG_s1: in order, with probability 0.5 a group's first window gets the step of a group of the
+  previous batch (the unrelated term).
+- onepass_file_mixG_allblocks_attn_s1: in order, all linear weights of the 6 blocks.
+- onepass_stream_mixG_s1 and plain_stream_mixG_s1 (the plain model on the same stream batches), and
+  plain_stream_learnedeta_s1 (its step sizes learned, like plain_learnedeta).
+
+Later runs: onepass_halves_file_mixG_s2/_s3 (seeds), onepass_halves_file_mixG_allblocks_attn_s1 (42 matrices),
+onepass_halves_keys_file_mixG_s1, onepass_halves_keys_unrel_file_mixG_s1, onepass_stream_drop{0.2,0.4}_mixG_s1 and
+onepass_stream_keys{,_drop0.2}_mixG_s1 (across steps, with step dropout and keys), onepass_halves_file_mixG_48k_s1 and
+onepass_halves_file_mixG_allblocks_48k_s1 (on the 48k batches, to compare with the two-pass 48k runs at about the same
+compute), onepass_stream_staleness_mixG_s1 (measures how out of date the carried step is).
+
+Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH_LEARNING.md), section 6), one window,
+Δ_unrel ≤ 0.001:
+
+| Objective (24k) | Base loss | Δ_same | Step time (× plain) |
+|---|---|---|---|
+| plain, step sizes learned afterwards | 1.950 | −0.035 | 1 |
+| two-pass `keys` (3 seeds) | 1.948 | −0.074 | 3.4 |
+| one pass, halves (3 seeds) | 1.953 | −0.059 | 1.35 (1.13 at 768 wide, attention form) |
+| one pass, in order | 1.945 | −0.060 | 2.2 |
+| one pass, in order, keys option | 1.955 | −0.067 | 2.2 |
+| one pass, across training steps | 1.968 | −0.078 | 1.9 (1.26 with 1024-token windows) |
+
+- One pass gets 79–91% of the two-pass benefit at the same number of steps, for 1.1–2 times the cost of plain training
+  (two-pass: 2.1–3.4 times, 8.4 with all linear weights plastic).
+- The unrelated-step option diverged in both runs (NaN after about 1000 steps): early in training, another file's step
+  lowers the loss of any text, so the term rewards larger and larger step sizes. Dropped.
+- In order with 42 plastic matrices, and across steps with the keys option (2 runs), also diverged. Halves never did.
+  Being diagnosed.
 
 ## Ideas not run yet
 

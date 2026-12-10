@@ -37,6 +37,12 @@ p.add_argument('--onepass_rounds', type=int, default=None, help='onepass (within
                'group (default G: one window per round; 2: the first half of the group writes, the second half reads)')
 p.add_argument('--onepass_keys', action='store_true', help="onepass: the keys option (the step's part of the input "
                'gradients counted twice)')
+p.add_argument('--onepass_form', default='copies', choices=['copies', 'attention'], help='onepass (within a training '
+               'step): build every group\'s weights (copies) or apply the step as linear attention (attention)')
+p.add_argument('--onepass_drop', type=float, default=0.0, help='onepass --stream: the probability that a window that is '
+               'not its group\'s first runs with no step')
+p.add_argument('--staleness_every', type=int, default=0, help='onepass --stream: every n steps, measure how out of date '
+               'the carried step is (objective.stream_staleness)')
 p.add_argument('--onepass_unrel', type=float, default=0.0, help="onepass: the probability that a group's first window "
                'runs with the step of a group of the previous batch')
 p.add_argument('--w_plain', type=float, default=1.0)
@@ -95,6 +101,8 @@ if os.path.exists(os.path.join(run_dir, 'results.json')):
 torch.manual_seed(args.seed)
 torch.set_float32_matmul_precision('highest')
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+if os.environ.get('CUDA_VISIBLE_DEVICES') and device.type != 'cuda': # (a broken node: don't train on the cpu for hours)
+    raise RuntimeError('a GPU was allocated but CUDA is not available')
 
 fd = FileData(args.data_dir, args.data_name)
 G_choices = [int(g) for g in args.G_choices.split(',')]
@@ -181,10 +189,10 @@ carry = {} # (onepass: the previous batch's steps, for --onepass_unrel)
 def objective(x, y, G, stats=False):
     # (the loss to backpropagate, terms). onepass backpropagates itself and returns the loss as a float
     if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group)
-        return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel)
+        return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel, p_drop=args.onepass_drop)
     if args.objective == 'onepass':
         return onepass_loss(model, x, y, G, rounds=args.onepass_rounds, keys=args.onepass_keys,
-                            p_unrel=args.onepass_unrel, carry=carry)
+                            p_unrel=args.onepass_unrel, carry=carry, form=args.onepass_form)
     if args.objective == 'plain':
         loss = model.losses(model(x, hidden=True), y).mean()
         return loss, {'plain': loss.item()}
@@ -205,8 +213,18 @@ def val_terms():
 
 model.train()
 step_times = []
+hist, staleness = [], [] # (stream: the last batches, for --staleness_every)
 while step < args.steps:
     x, y, G = sampler.get()
+    stale = {}
+    if args.stream and args.staleness_every:
+        if step % args.staleness_every == 0:
+            with amp():
+                stale = stream_staleness(model, x, y, G, carry, hist)
+            if stale:
+                staleness.append({'step': step, **stale})
+                print(f"step {step} staleness: " + ', '.join(f'{k[6:]} {v:.4g}' for k, v in stale.items()), flush=True)
+        hist = (hist + [(x, y, G)])[-16:]
     if device.type == 'cuda':
         torch.cuda.synchronize()
     t0 = time.time()
@@ -217,7 +235,20 @@ while step < args.steps:
     if torch.is_tensor(loss):
         loss.backward()
         loss = loss.item()
+    if not math.isfinite(loss): # (stop before a checkpoint keeps the broken parameters)
+        S = carry.get('S')
+        print(f'step {step}: loss {loss}, terms {terms}; parameters finite: '
+              f'{all(torch.isfinite(q).all().item() for q in model.parameters())}; carried step finite: '
+              f'{None if S is None else all(torch.isfinite(t).all().item() for t in S)}', flush=True)
+        raise RuntimeError(f'the loss is {loss} at step {step}')
     grad_norm = torch.nn.utils.clip_grad_norm_([p for g in optimizer.param_groups for p in g['params']], args.clip)
+    if not torch.isfinite(grad_norm): # (what is not finite, before the optimizer step spreads it to every parameter)
+        bad = [nm for nm, q in model.named_parameters() if q.grad is not None and not torch.isfinite(q.grad).all()]
+        S = carry.get('S')
+        print(f'step {step}: gradient not finite in {bad[:8]} ({len(bad)} parameters); terms {terms}; eta '
+              f'{[round(e, 4) for e in model.eta().flatten().tolist()]}; carried step finite: '
+              f'{None if S is None else all(torch.isfinite(t).all().item() for t in S)}', flush=True)
+        raise RuntimeError(f'the gradient is not finite at step {step}')
     optimizer.step()
     scheduler.step()
     if device.type == 'cuda':
@@ -228,6 +259,7 @@ while step < args.steps:
            'train/lr': scheduler.get_last_lr()[0], 'perf/step_time': step_times[-1]}
     for k, v in terms.items():
         log[f'train/{k}'] = v
+    log.update(stale)
     if 'cross' in terms and G > 1:
         log['train/benefit'] = terms['plain'] - terms['cross'] # what the update from the group-mates gains
         log[f'train/benefit_G{G}'] = log['train/benefit']
@@ -255,7 +287,7 @@ torch.save(model.state_dict(), os.path.join(run_dir, 'model.pt'))
 results = {'args': vars(args), 'model': dataclasses.asdict(config), 'n_params': n_params, 'eta': model.eta().flatten().tolist(),
            'mean_step_time': sum(step_times[10:]) / (len(step_times) - 10) if len(step_times) > 10 else None,
            'peak_mem_gb': torch.cuda.max_memory_allocated() / 1e9 if device.type == 'cuda' else None,
-           'val': val_terms()}
+           'val': val_terms(), 'staleness': staleness}
 model.use_compiled = False # the evaluation: float32, eager (it uses many batch shapes)
 model.set_exact(False)
 if not args.no_eval:

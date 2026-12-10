@@ -31,8 +31,9 @@ def settings_of(model, absolute):
     return [(f'x{m:g}', eta * m) for m in MULTS]
 
 
-def trajectories(model, fd, files, T, n, settings, norm, device, batch_files, check=CHECK):
-    # per setting and K: one record per file (the deltas after K steps)
+def trajectories(model, fd, files, T, n, settings, norm, device, batch_files, check=CHECK, sequential=False):
+    # per setting and K: one record per file (the deltas after K steps). sequential: every step is on one write window,
+    # in order (window k mod n_A at step k), instead of on the summed gradients of all n_A windows
     fs = [f for f in files if len(f['write']) >= n]
     out = {lab: {k: [] for k in check} for lab, _ in settings}
     base = []
@@ -49,7 +50,11 @@ def trajectories(model, fd, files, T, n, settings, norm, device, batch_files, ch
         for lab, eta in settings:
             W = None
             for k in range(1, max(check) + 1):
-                W = consolidate(model, xw, yw, n, eta, norm, W=W) # (nb, out, in) per matrix: one model per file
+                if sequential: # (the write windows are file by file: window i of every file is xw[i::n])
+                    i = (k - 1) % n
+                    W = consolidate(model, xw[i::n], yw[i::n], 1, eta, norm, W=W)
+                else:
+                    W = consolidate(model, xw, yw, n, eta, norm, W=W) # (nb, out, in) per matrix: one model per file
                 if k not in check:
                     continue
                 d = {s: position_losses(model, x, y, W).view(nb, -1, T) - l0[s] for s, (x, y) in sets.items()}
@@ -79,6 +84,7 @@ if __name__ == '__main__':
     p.add_argument('--n_A', default='1,4')
     p.add_argument('--absolute', action='store_true', help='absolute step sizes (plain models, whose eta is not trained)')
     p.add_argument('--max_files', type=int, default=None, help='for a quick test')
+    p.add_argument('--sequential', action='store_true', help='one step per write window, in order (K = n_A x passes)')
     a = p.parse_args()
     from architecture.config import ModelConfig
     with open(os.path.join(a.run_dir, 'config.json')) as f:
@@ -94,11 +100,12 @@ if __name__ == '__main__':
     files = eval_files(fd, a.split, T, 1234 + (1 if a.split == 'report' else 0)) # (evaluate.run_all's seeds)
     if a.max_files:
         files = files[:a.max_files]
-    res = {'eta': model.eta().flatten().tolist(), 'check': list(CHECK)}
+    res = {'eta': model.eta().flatten().tolist(), 'sequential': a.sequential}
     for n in [int(v) for v in a.n_A.split(',')]:
         t0 = time.time()
+        check = tuple(n * q for q in (1, 2, 4, 8)) if a.sequential else CHECK
         traj, base = trajectories(model, fd, files, T, n, settings_of(model, a.absolute), norm, device,
-                                  batch_files=max(32 // n, 4))
+                                  batch_files=max(32 // n, 4), check=check, sequential=a.sequential)
         res[n] = {lab: {k: summarize(v) for k, v in by_k.items()} for lab, by_k in traj.items()}
         res[f'base_{n}'] = {s: sum(b[s] for b in base) / len(base) for s in base[0]}
         print(f'n_A {n}: {time.time() - t0:.0f}s', flush=True)

@@ -61,16 +61,34 @@ There are two ways to schedule the rounds:
   cached hidden states of the previous segment, with a stop-gradient). The batches stay full, but a window's step was
   computed with parameters up to $G-1$ optimizer updates old.
 
-**What a step costs.** Each group runs with its own copy of every plastic matrix, $W_m - \eta_m S_{m,k}$, where
-$S_{m,k}$ is the group's summed gradient so far ($K$ copies, built on the fly). A linear layer in normal training costs
-three matrix products per window: the output in the forward pass, and in the backward pass the gradient of the input and
-the gradient of the weights. Here it is the same three, with the weight gradient computed per group instead of summed
-over the batch. That per-group gradient $g_{m,k}$ then serves three purposes at once: it is added to $S_{m,k}$ (the step
-for the group's later windows), its sum over the groups is the gradient of $W_m$, and $-\sum_k \langle S_{m,k},
-g_{m,k} \rangle$ is the gradient of $\eta_m$ (`model.GroupLinear`). So the arithmetic is that of normal training. The
-extra cost is memory traffic: the $K$ copies of the plastic matrices, which for large models would favour the linear
-attention form of section 7 of IN_BATCH_LEARNING.md (its cost relative to the layer is about $T (d_\text{in} +
-d_\text{out}) / (d_\text{in} d_\text{out})$, which shrinks as the model gets wider).
+**What a step costs.** There are two ways to apply a group's step to its later windows (`--onepass_form`).
+
+- **Copies** (`copies`, `model.GroupLinear`, the default). Each group runs with its own copy of every plastic matrix,
+  $W_m - \eta_m S_{m,k}$, where $S_{m,k}$ is the group's summed gradient so far ($K$ copies, built on the fly). A linear
+  layer in normal training costs three matrix products per window: the output in the forward pass, and in the backward
+  pass the gradient of the input and the gradient of the weights. Here it is the same three, with the weight gradient
+  computed per group instead of summed over the batch. That per-group gradient $g_{m,k}$ then serves three purposes at
+  once: it is added to $S_{m,k}$ (the step for the group's later windows), its sum over the groups is the gradient of
+  $W_m$, and $-\sum_k \langle S_{m,k}, g_{m,k} \rangle$ is the gradient of $\eta_m$. So the arithmetic is that of normal
+  training. The extra cost is memory traffic: $K$ copies of the plastic matrices per round, whatever the number of tokens.
+  It is small when every group has many tokens per round (long windows, large $G$) and large when there are many small
+  groups. A second, smaller problem: the copies are rounded to bf16, so a step much smaller than the weights loses some
+  of its precision.
+- **Attention** (`attention`, `model.GroupKVLinear`, within a training step only). A gradient step on a linear layer,
+  applied to new inputs, is linear attention over the step's tokens: $(W - \eta D^\top U) u = W u - \eta D^\top (U u)$,
+  with the inputs $U$ of the earlier tokens as keys and their output gradients $D$ as values (section 7 of
+  IN_BATCH_LEARNING.md, and Irie et al. 2022, "The dual form of neural networks revisited"). So the first round is a
+  normal linear layer whose backward pass also keeps its inputs and output gradients, per group. A later round is a
+  normal linear layer plus one linear attention read of its group's earlier tokens: two extra batched matrix products in
+  the forward pass and two in the backward pass, of size (the round's tokens) × (the group's earlier tokens) ×
+  $(d_\text{in} + d_\text{out})$. The weight gradient is one matrix product over the whole batch, as in normal training,
+  and the gradient of $\eta_m$ comes from the two score matrices, $-\sum (u U^\top) \odot (g_y D^\top)$. No per-group
+  weights are ever built, and the step's part of the output is computed separately, so it is not rounded into the
+  weights. Its cost relative to the layer is about $T_\text{earlier} (d_\text{in} + d_\text{out}) / (d_\text{in}
+  d_\text{out})$, which is small for wide models and short groups.
+
+Both forms give the same values and gradients (float64, `inbatch/tests/check_onepass.py`). Measured costs are in
+section 6.
 
 ## 3. How it relates to the two-pass objective
 
@@ -114,10 +132,17 @@ earlier training steps. Transformer-XL caches the previous segment's hidden stat
 with the current weights.)
 
 **The model without any step is never trained directly.** The first window of every group runs with the model's own
-weights, so it is trained directly. With group sizes drawn from 1, 2, 4, 8, that is 47% of the windows. (At the character
-level, dropping the plain term of the two-pass objective, `w_plain 0`, cost nothing.) The unrelated term of the
-two-pass objective has no counterpart yet. It could be added by giving the first window of a group the step of the
-previous group in its row.
+weights, so it is trained directly. With group sizes drawn from 1, 2, 4, 8, that is 47% of the windows within a training
+step (halves: more than half). Across training steps, every row is in a group most of the time, and only 17% of the
+windows ran without a step: there `--onepass_drop q` runs each other window without its step with probability $q$
+(its gradient still joins the step), so that about $q$ of the windows train the model without a step.
+
+The unrelated term of the two-pass objective can be added by giving the first window of a group the step of a group of
+the previous batch, with probability `--onepass_unrel`. It does not work: both runs with it diverged (section 6). Early
+in training, a gradient step taken on any file lowers the loss on every other file (the model is still learning what is
+common to all of them), so the windows that ran with another file's step had a lower loss than those with no step (3.18
+against 3.60 at step 1250), and the term rewarded larger and larger step sizes. In the two-pass objective, the unrelated
+step comes from the same batch at the same parameters, and the plain term is computed on every window.
 
 **It is first-order only.** It is, like the `first_order` option. At the character level, `first_order` and `keys` gave
 the same results (IN_BATCH_LEARNING_RESULTS.md, Phase 2). The `keys` option can also be had for free, in expectation,
@@ -128,8 +153,8 @@ inject $-\eta \, D_r \, g_{m,j}$ (window $r$'s output gradients times window $j$
 window $r$'s graph. So doubling the step's contribution to the input gradients in window $r$'s backward pass adds the
 reverse pair's keys term, and over the random order this gives the pair structure of the `keys` option. (The doubled
 term also changes the output gradients that later windows use as their step, by $O(\eta)$, which changes the step at
-$O(\eta^2)$.) Not implemented yet. The `exact` option has no such shortcut: its extra term goes through the backward pass
-of the writing window.
+$O(\eta^2)$.) This is `--onepass_keys`. The `exact` option has no such shortcut: its extra term goes through the backward
+pass of the writing window.
 
 ## 5. Deployment
 
@@ -139,4 +164,85 @@ order. The two-pass rule (one step on the summed gradients, all at the model's o
 
 ## 6. Results
 
-(to be filled in)
+All runs: token data (`pycode_tok`), the 384 × 6 model, windows of 256 tokens, batch 64, 24k steps, same-file groups of
+1, 2, 4 or 8 windows, top 3 MLPs plastic unless noted, seed 1 unless noted. The within-step runs see the same batches as
+T_M0_plain_s1 (plain) and T_M1_file_s1 (two-pass, `keys`). Δ_same at matched damage is the best Δ_same over step sizes
+with Δ_unrel at most the given level (report files), as in the analyses file. "Loss after" is the base loss plus Δ_same
+(one window, Δ_unrel ≤ 0.001). Step time is relative to plain training, from the timing runs below (copies form).
+
+| Objective | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Loss after | Step time |
+|---|---|---|---|---|---|---|
+| plain (T_M0_plain_s1) | 1.950 | −0.000 | −0.001 | − | 1.950 | 1 |
+| plain, step sizes learned afterwards (plain_learnedeta_s1) | 1.950 | −0.035 | −0.047 | −0.052 | 1.915 | 1 |
+| two-pass `keys` (T_M1_file_s1) | 1.944 | −0.071 | −0.112 | −0.110 | 1.873 | 3.4 |
+| one pass, halves (3 seeds) | 1.953 ± 0.006 | −0.059 ± 0.001 | −0.098 ± 0.006 | −0.080 ± 0.001 | 1.894 | 1.35 |
+| one pass, in order | 1.945 | −0.060 | −0.106 | −0.079 | 1.885 | 2.2 |
+| one pass, in order, `--onepass_keys` | 1.955 | −0.067 | −0.116 | −0.089 | 1.888 | 2.2 |
+| one pass, across training steps | 1.968 | −0.078 | −0.135 | −0.103 | 1.890 | 1.9 |
+| plain, across training steps (same batches), step sizes learned afterwards | 1.956 | −0.029 | −0.044 | −0.043 | 1.927 | 1 |
+
+With all 6 blocks plastic, attention projections included (42 matrices):
+
+| Objective | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Step time |
+|---|---|---|---|---|---|
+| plain, step sizes learned afterwards | 1.950 | −0.044 | −0.052 | −0.072 | 1 |
+| two-pass `keys` | 1.955 | −0.080 | −0.121 | −0.115 | 7.6 |
+| one pass, halves | 1.956 | −0.061 | −0.100 | −0.087 | 2.3 |
+| one pass, in order | diverged (NaN at step 6750) | | | | 4.5 |
+
+What this shows:
+
+- Every one-pass variant learns a step that is about twice as useful as the plain model's learned step, at a fraction of
+  the two-pass cost. Halves gets 79% of the two-pass benefit (−0.059 against −0.074, both over 3 seeds; the halves seeds agree to
+  ±0.001) for 1.35 times the plain step time at this size (two-pass: 3.4 times). In order gets 82%, with the keys option
+  91%.
+- The comparison is at the same number of steps, which favours the two-pass objective: in its time, halves could run
+  2.5 times as many steps. Runs at 48k steps are below (pending).
+- Across training steps, the step is the most useful of all (−0.078, more than the two-pass −0.071), but the base loss
+  is 0.012 worse than the plain model on the same batches (1.968 against 1.956), so the loss after the step is about the
+  same as in order and halves. Only 17% of its windows ran without a step (47% within a training step), which is the
+  likely reason: the objective puts more weight on the step and less on the model without it. The `--onepass_drop` runs
+  test this (pending). The stream batches themselves cost 0.006 (plain on stream batches: 1.956 against 1.950), because
+  a row keeps the same file for several training steps.
+- The keys option makes the step 11% more useful, and costs 0.010 of base loss.
+
+**Several steps on the same window at deployment** (`multistep.py`, question 8 of the analyses file). The best Δ_same
+with up to 32 steps, against one step (one window, Δ_unrel ≤ 0.005): two-pass −0.112 → −0.136 (+21%), halves −0.097 →
+−0.111 (+15%), in order −0.106 → −0.114 (+7%), in order with keys −0.116 → −0.125 (+8%), across steps −0.135 → −0.138
+(+2%), plain with learned step sizes −0.047 → −0.074 (+58%). At Δ_unrel ≤ 0.001, more steps gain nothing for any
+one-pass model. The models trained with one step per window in order (in order, across steps) gain the least from more
+steps at deployment, but their single step is already as good as the two-pass model's best multi-step result.
+
+**Compared with in-context learning** (`inbatch/incontext.py`, question 8). Every read window is split into a 128-token
+prefix and the 128 tokens after it. In context, the prefix lowers the loss of the second half by 0.48. One SGD step on
+the prefix alone (then the second half scored alone) gets, at Δ_unrel ≤ 0.001 and ≤ 0.005: plain with learned step
+sizes 11% and 21% of that, two-pass 20% and 41%, halves 15% and 26%, across steps 25% and 43%.
+
+**Cost** (A100, training step time relative to plain training on the same batch, top 3 MLPs plastic, copies form,
+from 60-step runs; `inbatch/tests/onepass_timing.sh`):
+
+| Model, batch × window | plain (s/step) | halves | in order | across steps | two-pass `keys` |
+|---|---|---|---|---|---|
+| 384 × 6, 64 × 256 | 0.026 | 1.35 | 2.2 | 1.9 | 3.4 |
+| 768 × 12, 64 × 256 | 0.097 | 1.30 | 1.78 | 1.98 | 2.5 |
+| 1024 × 16, 64 × 256 | 0.215 | 1.25 | 1.66 | 1.81 | 2.1 |
+| 384 × 6, 16 × 1024 | 0.027 | 1.21 | 1.97 | 1.26 | 3.4 |
+| 768 × 12, 16 × 1024 | 0.102 | 1.12 | 1.36 | 1.24 | 2.4 |
+
+With all linear weights plastic (768 × 12, 16 × 1024): halves 1.87, two-pass 8.4. At 64 × 256 the all-linear runs of the
+768 and 1024 models ran out of memory in the copies form (the per-group copies of 84 or 112 matrices).
+
+Where the overhead of halves goes (`inbatch/tests/bench_onepass.py`, random tokens, 768 × 12, 64 × 256): plain training
+split into two micro-batches costs 1.05 times plain. Halves in the copies form costs 1.78 (G = 2), 1.36 (G = 4) and
+1.25 (G = 8) times plain: the copies cost the most when there are many small groups. In the attention form, halves costs
+1.13 (G = 2) and 1.15 (G = 4) times plain. So, apart from the per-group bookkeeping, one-pass halves costs what gradient
+accumulation over two micro-batches costs. (The 384 × 6 model is too small for this: there, even eight plain
+micro-batches cost 3.1 times one batch, from kernel launches.)
+
+**Stability.** In order with 42 plastic matrices diverged (NaN at step 6750), and so did two runs across training steps
+with the keys option (steps 3000 and 12750). Halves, and in order with the top 3 MLPs, trained stably. In order and
+across steps, the steps are sequential: each window's gradient is taken at weights already moved by the earlier windows'
+steps, so the inner loop is up to 7 SGD steps with a learned step size, which can run away when the step size reaches
+the stability limit for some file. With halves, every gradient in the step is taken at the model's own weights, and
+there is one step, as at deployment. (Being diagnosed: the largest step relative to its matrix stayed near 5% until the
+divergence, so it is not a slow growth.)
