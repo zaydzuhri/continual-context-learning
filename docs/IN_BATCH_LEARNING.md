@@ -1,494 +1,343 @@
-# HANDOFF: In-batch learning (training a slow learner the way ICL was trained)
+# In-batch learning
 
-For the agent working overnight in the `continual-context-learning` repo. This is a **new project**, separate from the TTT-E2E work in this repo. It reuses the repo's model code, data and job scripts, but none of the TTT-E2E variants.
+This document explains how in-batch learning works, from the motivation to the exact training objective and the way we
+test it. It contains no results and no implementation details. The results are in
+[IN_BATCH_LEARNING_RESULTS.md](IN_BATCH_LEARNING_RESULTS.md). The original project handoff, with the first run plan, is
+[HANDOFF_IN_BATCH_LEARNING.md](HANDOFF_IN_BATCH_LEARNING.md).
 
-Nothing here has been tried yet. Every claim about what will happen is a hypothesis. Read the whole file before writing code.
+## 1. Overview
 
-**Name.** The project is called **in-batch learning**, by analogy with in-context learning. ICL learns from the earlier tokens of its context, through attention. Here the model learns from the *other sequences of its batch*, through its weights.
+In-batch learning is a way to pretrain a language model so that one plain gradient step on a piece of new text makes the
+model better at predicting related text.
 
----
+- **During training**, each window of text in a batch is predicted by the model as it would be after one SGD step on
+  other windows of the same batch that come from the same document. The loss of that prediction is an ordinary
+  next-token loss, and its gradient trains the model to get the most out of such a step.
+- **At deployment**, the model takes exactly that SGD step on new text. We call this step consolidation. After it, the
+  new text no longer needs to be in the context.
 
-## TL;DR
+The name comes from in-context learning (ICL). With ICL, a model learns from the earlier tokens of its context, through
+attention. With in-batch learning, the model learns from the other windows of its batch, through its weights.
 
-**The idea.** During pretraining, predict each sequence with the model **as it would be after one plain SGD step on the other, related sequences of its batch group**. Training is ordinary next-token loss and stays fully parallel.
+## 2. Motivation
 
-**At deployment,** consolidating new text is exactly that same SGD step: one plain gradient step on the new text, then the text can leave the context.
+Language models should keep learning from what they see during long use (agent sessions, tool output, user feedback) and
+keep it in their weights.
 
-**What this tests:** whether gradient descent can shape a good "slow learner" (weights that learn usefully from one exposure) the same way it shaped in-context learning. ICL was shaped by a mechanism inside the forward pass, attention over the context. Here a mechanism across the batch, tied to the weights, plays that role.
+- ICL already learns quickly from the context, but what it learns is lost once the text leaves the context.
+- Moving what was learned into the weights is what we call consolidation.
+- Plain SGD on the new text is a poor consolidation rule. One step on a piece of text stores it in roughly the form it
+  was seen in, and the stored knowledge is often not usable in other forms. Examples: knowledge that is memorized but
+  can't be extracted (Allen-Zhu and Li), edits that don't carry over to their implications (RippleEdits), and the
+  reversal curse.
+- The working alternatives all spend extra compute on each piece of text to create more training signal from it:
+  many epochs, synthetic rephrasings, self-distillation.
 
-**Tonight:**
-1. Build grouped data, the training objective, a deployment-time evaluation, and float64 exactness/leakage tests.
-2. Run the main comparison, 3 seeds each: a normally pretrained model, an in-batch model trained with same-file groups, and an in-batch model trained with random groups.
-3. Run the controls and ablations.
-4. Write up results.
+Gradient descent did produce one very sample-efficient learner, namely ICL. Three things made that happen:
 
----
+1. **The objective.** Next-token prediction on documents rewards using the earlier context everywhere.
+2. **The learner is inside the computation that the loss is differentiated through.** Attention over the context is part
+   of the forward pass, so ordinary gradients shape how the model uses its context.
+3. **The data.** Text is bursty and diverse, which favors learning from context (Chan et al., Raventós et al.).
 
-## 1. How we got here
+For learning in the weights, point 2 is missing. The windows of a batch affect each other only through the next weight
+update, and that update happens outside the computation the loss is differentiated through. No part of training asks
+whether an update on one window helps predict another.
 
-This section is the reasoning; the next ones are the spec. Keep it in the repo docs, because it explains the design choices.
+In-batch learning adds exactly that question to the loss. The loss of each window is computed after a step on its
+related batch-mates, so the gradient of the loss shapes how much the model gains from one SGD step on related text.
 
-**Goal.** Language models should keep learning from what they see during long use (agent sessions, tool output, user feedback) and carry it into their weights.
+In meta-learning terms this is one-step MAML. A group of related windows plays the role of a task, and each window of the
+group in turn is the query. It differs from the meta-learning setups we tried before in four ways: there is one step, it
+is computed exactly and in parallel, it uses natural data, and the learner at deployment is plain SGD.
 
-- In-context learning (ICL) is already an excellent fast learner.
-- What's missing is **consolidation**: moving what was learned in context into the weights, so it survives once the context is gone and generalizes like ICL does.
-- We assume integration into weights is needed.
-- We don't draw a hard line between facts and skills; consolidation should cover both, like ICL does.
+## 3. Setup and notation
 
-**Why it's hard: it's a sample-efficiency problem for the slow learner.** One observation (e.g. one tool error, seen once) has to change behavior in many future situations.
+**Model.** $f_\theta$ is a transformer language model with parameters $\theta$.
 
-- Replay and synthetic data multiply training *signals*, never *observations*.
-- Plain SGD on raw text stores the text in the form it was seen, but doesn't make it usable in other forms:
-  - knowledge can be "memorized but not extractable" ([Allen-Zhu & Li, Physics of LMs 3.1](https://arxiv.org/abs/2309.14316));
-  - knowledge editing fails to propagate to implications ([Cohen et al., RippleEdits](https://arxiv.org/abs/2307.12976));
-  - the reversal curse.
-- Context distillation (training the model without the context to match itself with the context) generalizes only about as far as the queries it was trained on. [Cartridges](https://arxiv.org/abs/2506.06266) needs heavy synthetic self-study.
-- The field's working methods all spend compute per observation to make more training signal out of it:
-  - many epochs plus strong regularization ([Kim et al. 2025](https://arxiv.org/abs/2509.14786));
-  - many updates per sample plus resets in RL ([D'Oro et al. 2023](https://openreview.net/forum?id=OpC-9aBBVJe));
-  - synthetic data (ARC, [Active Reading](https://arxiv.org/abs/2508.09494));
-  - self-distillation ([SDFT](https://arxiv.org/abs/2601.19897)).
-- No known learning rule makes one exposure integrate the way ICL does.
+**Window.** A window is a sequence of $T+1$ consecutive tokens $x_j = (x_{j,1}, \dots, x_{j,T+1})$. The model reads the
+first $T$ tokens and predicts the next token at every position.
 
-**The key observation: gradient descent *produced* ICL,** the most sample-efficient learner we have. Three ingredients did it:
+**Loss of a window.** The loss of window $j$ is its mean next-token negative log-likelihood:
 
-1. **The objective.** Next-token prediction on documents rewards using earlier context everywhere. Every document is a small task.
-2. **The inner learner sits inside the computation the loss is differentiated through.** Attention over the context is in the forward pass, so ordinary first-order gradients shape it.
-3. **Data properties:** burstiness and diversity ([Chan et al. 2022](https://arxiv.org/abs/2205.05055); [Raventós et al. 2023](https://arxiv.org/abs/2306.15063) on the task-diversity threshold).
+$$\ell_j(\theta) = -\frac{1}{T} \sum_{t=1}^{T} \log p_\theta\left(x_{j,t+1} \mid x_{j,1}, \dots, x_{j,t}\right).$$
 
-**Why no slow learner emerged the same way.** Ingredient 2 is missing for the weights.
+**Batch and groups.** A batch has $B$ windows, split into $K$ groups of $G$ windows each, so $B = KG$.
 
-- Sequences in a batch are connected through the weights: all contribute to one SGD update, and later batches use it. But that connection is **outside** what the loss is differentiated through.
-- Nothing ever asks "does the update from sequence A help on sequence B?"
-- Modern pretraining is single-pass and shuffled, so not even the weak implicit pressure from consecutive steps links related text.
+- $\mathcal{G}_k$ is the set of windows in group $k$, for $k = 1, \dots, K$.
+- $g(i)$ is the group that window $i$ belongs to.
+- The group-mates of window $i$ are the other windows of its group, $\mathcal{G}_{g(i)} \setminus \{i\}$.
 
-The evidence fits:
+By default, the $G$ windows of a group come from the same source file. They don't overlap, so no token appears in two
+windows of the same group. Files are picked with probability proportional to their length. Two other ways of building
+groups are used for comparison:
 
-- the ability to absorb new knowledge **declines** during pretraining ([knowledge entropy decay](https://arxiv.org/abs/2410.01380); [loss of plasticity](https://www.nature.com/articles/s41586-024-07711-7));
-- ICL improves during pretraining.
+- random grouping: the $G$ windows come from $G$ different, randomly chosen files;
+- directory grouping: the $G$ windows come from $G$ different files in the same directory.
 
-There is also evidence that how well weights learn *can* be shaped by data:
+**Plastic matrices.** The plastic matrices $W_1, \dots, W_M$ are the weight matrices that the step changes. All other
+parameters stay fixed during the step. By default they are the three MLP matrices of each of the top 3 blocks, so
+$M = 9$. In each of these blocks, the MLP computes, for every token,
 
-- **Allen-Zhu & Li's "celebrity helps minority":** adding augmented biographies for *other* people raised QA accuracy on people seen in only one form from 4.4% to 86.8%. That means the model learned to *write* single-form facts in a usable format.
-- **Anticipatory recovery** under structured, repeated document order ([Yang et al. 2024](https://arxiv.org/abs/2403.09613)).
-- **Scale:** larger models memorize faster ([Tirumala et al. 2022](https://arxiv.org/abs/2205.10770)).
+$$a_1 = W^{(1)} u, \qquad a_2 = W^{(2)} u, \qquad z = \mathrm{silu}(a_1) \odot a_2, \qquad o = W^{(3)} z,$$
 
-**The idea.** Give the **batch dimension** the role the context dimension plays for ICL: a mechanism that connects sequences across the batch, is tied to the weights, and sits inside the loss's computation.
+where $u$ is the MLP's input. So the input of $W^{(1)}$ and $W^{(2)}$ is $u$, and the input of $W^{(3)}$ is $z$.
 
-That mechanism exists exactly: the **dual form of gradient descent** ([Irie, Csordás & Schmidhuber 2022](https://arxiv.org/abs/2202.05798)). A linear layer trained by gradient descent equals unnormalized linear attention over its training data, with:
+Optionally, the four attention projections of each plastic block are plastic too. With $n$ the block's normalized input
+at a token and $c$ the attention output before the output projection,
 
-- keys = the layer's inputs;
-- values = the error signals at its outputs.
+$$q = W^{(Q)} n, \qquad k = W^{(K)} n, \qquad v = W^{(V)} n, \qquad a = W^{(O)} c.$$
 
-So "process sequence i with the weights after one SGD step on sequences j ≠ i" is "in-batch linear attention over (input, error) pairs at every plastic matrix." It is exact, parallel, and shaped like attention.
+So the input of $W^{(Q)}$, $W^{(K)}$ and $W^{(V)}$ is $n$, and the input of $W^{(O)}$ is $c$. Everything below holds for
+any of these matrices, since each one is applied to every token separately. The embeddings and the output layer are
+never plastic.
 
-- **Leave-one-out:** sequence i never sees its own gradient. Otherwise the objective rewards memorizing text you just trained on.
-- **Relatedness** comes from **batching** (pieces of the same file, files of the same package), not from hand-designed data. This mirrors retrieval-grouped batching of arbitrary corpora ([In-Context Pretraining](https://arxiv.org/abs/2310.10638)).
+**Step sizes.** Every plastic matrix $W_m$ has its own step size $\eta_m > 0$. The step sizes are learned along with the
+other parameters (as $\eta_m = e^{\lambda_m}$, with $\lambda_m$ trained).
 
-**Same file vs. random groups.** The method has to work on arbitrary data with no curation.
+## 4. The step
 
-- **Same-file grouping meets that bar.** Every corpus has documents. Grouping pieces of one document is the batch-level counterpart of what ICL trains on: earlier and later tokens of one document.
-- **Fully random groups are a different question.** They are the counterpart of shuffling text *across* documents. Nothing in sequence i depends on its group-mates, so an update can only teach what's generic to all Python code (common identifiers, idioms, style). The pressure to write specifics in a reusable way disappears.
+For a set of windows $A$, let $\theta_A$ be the parameters after one plain SGD step on the windows in $A$, applied to the
+plastic matrices only:
 
-So we expect `M1_random` to gain much less than `M1_file` on specifics. Run it anyway as a full arm with 3 seeds:
+$$W_m \;\leftarrow\; W_m - \eta_m \, c_A \sum_{j \in A} \nabla_{W_m} \ell_j(\theta) \qquad \text{for } m = 1, \dots, M,$$
 
-- if it helps at all, there's a generic benefit worth knowing about;
-- if it matches `M1_file`, the gains don't come from relatedness, and that changes how we read everything else.
+with every other parameter unchanged. All the gradients are taken at $\theta$, as in any SGD step. The constant $c_A$ sets
+how the step depends on the amount of text:
 
-**Honest framing.** Mathematically this is **one-step MAML**: the "task" is a group of related sequences, and each sequence in turn is held out as the query. What's different from the meta-learning we were unhappy with:
+- sum normalization (the default): $c_A = 1$, so more windows make a larger step, like SGD on more data;
+- mean normalization: $c_A = 1/|A|$, so the step size doesn't depend on the number of windows.
 
-- one step, not an unrolled chain;
-- computed exactly and in parallel;
-- natural data;
-- the deployed learner is plain SGD.
+For an empty set, $\theta_\emptyset = \theta$.
 
-**How this differs from existing cross-example attention.**
+## 5. The training objective
 
-- [Non-Parametric Transformers](https://arxiv.org/abs/2106.02584), [TRIME](https://arxiv.org/abs/2205.12674), Memorizing Transformers and In-Context Pretraining all connect examples through **softmax attention over activations**. That makes a bigger ICL, i.e. retrieval, not a slow learner.
-- Softmax over stored items can't be folded into fixed-size weights.
-- The dual-form term *can*: summing its outer products into W gives the same outputs. So what the model learns to exploit is a real weight update.
+The objective has three terms. Each is a mean over the $B$ windows of the batch.
 
-**One lesson carried over from the TTT-E2E work in this repo:** a model trained exactly through some update rule learns *that rule*. So the deployment rule must be **exactly** the trained rule:
+**Plain term.** The ordinary language-model loss:
 
-- same loss normalization;
-- same η (step size);
-- same plastic matrices;
-- plain SGD (no Adam, no clipping unless it's also in training).
+$$L_{\text{plain}} = \frac{1}{B} \sum_{i=1}^{B} \ell_i(\theta).$$
 
----
+**Cross term.** Each window is scored after a step on its group-mates. Its own gradient is left out of the step
+(leave-one-out):
 
-## 2. Terms used here
+$$L_{\text{cross}} = \frac{1}{B} \sum_{i=1}^{B} \ell_i\left(\theta_{\mathcal{G}_{g(i)} \setminus \{i\}}\right).$$
 
-- **Plastic matrices:** the linear maps that consolidation updates. Default: the three MLP matrices (`lin_1`, `lin_2`, `lin_3`) of the top 3 blocks. Option: all blocks.
-- **Group:** G sequences grouped together in one batch (batch = K groups × G). Default: G non-overlapping windows of the same source file. Comparison arm: G windows from random files.
-- **In-batch objective:** the loss of each sequence after one SGD step on its group-mates (leave-one-out).
-- **Unrelated-query term:** the loss of a sequence after one SGD step on a *different* group. It penalizes damage to unrelated text.
-- **Consolidation step (deployment):** one plain SGD step, on the plastic matrices only, on new text, with the trained η.
-- **Write windows / read windows (evaluation):**
-  - write windows: the text we consolidate;
-  - read windows: other text from the same file, never in context, scored after consolidation.
-- **η:** the consolidation step size, a learned positive scalar per plastic matrix.
+**Unrelated term.** Each window is scored after a step on all the windows of a different group:
 
----
+$$L_{\text{unrel}} = \frac{1}{B} \sum_{i=1}^{B} \ell_i\left(\theta_{\mathcal{G}_{\pi(g(i))}}\right), \qquad \pi(k) = k - 1 \bmod K.$$
 
-## 3. Formulation
+The map $\pi$ pairs every group with a different group, so the step never contains the window being scored.
 
-### Objective
+**Total.** The training loss is the weighted mean of the three terms:
 
-```
-l_j(θ)  = mean over the T tokens of sequence j of the next-token NLL          (fixed normalization)
-θ_{-i}  = θ − η · Σ_{j in group(i), j≠i} ∇_θ l_j(θ)                           (plastic matrices only)
-L(θ)    = w_plain · mean_i l_i(θ)
-        + w_cross · mean_i l_i(θ_{-i})
-        + w_unrel · mean_k l_k(θ − η · Σ_{j in group π(g(k))} ∇ l_j(θ))      (π: a derangement of the groups)
-        (divide by w_plain + w_cross + w_unrel)
-```
+$$L = \frac{w_{\text{plain}} L_{\text{plain}} + w_{\text{cross}} L_{\text{cross}} + w_{\text{unrel}} L_{\text{unrel}}}{w_{\text{plain}} + w_{\text{cross}} + w_{\text{unrel}}},$$
 
-The default is "sum" normalization over group-mates, matching an SGD step on more data. Option "mean" divides by the number of group-mates. With G = 1 a sequence has no group-mates, and the cross term equals the plain loss.
+with all three weights equal to 1 by default.
 
-### Dual form for one plastic matrix
+**Group size.** At every training step, $G$ is drawn from $\{1, 2, 4, 8\}$, and $K = B/G$. With $G = 1$ a window has no
+group-mates, so $L_{\text{cross}} = L_{\text{plain}}$. With $K = 1$ there is no other group, and the unrelated term is
+left out.
 
-For `y = W u` (W is out × in), the per-sequence gradient is a sum of outer products over that sequence's tokens:
+The reason for each part:
 
-```
-∇_W l_j = Σ_t δ_{j,t} u_{j,t}^T          δ_{j,t} = ∂l_j/∂y_{j,t}       (= D_j^T U_j with U_j (T×in), D_j (T×out))
-W_{-i} u = W u − η Σ_{j≠i, same group} Σ_t δ_{j,t} (u_{j,t} · u)     ← unnormalized linear attention
-```
+- **Leave-one-out.** If window $i$'s own gradient were part of its step, the objective would reward memorizing the text
+  the model just stepped on, and predicting that same text again.
+- **The cross term** is what trains the model to benefit from a step on related text.
+- **The unrelated term.** The cross term alone rewards helping related text and never penalizes hurting other text. The
+  unrelated term measures that damage and trains against it.
+- **Same-file groups.** Relatedness comes only from how batches are built, so the method needs no curated data. Every
+  corpus has documents. Pieces of one document in one group are the batch-level counterpart of the earlier and later
+  tokens of one document that ICL learns from. With random grouping, a window's group-mates share nothing specific with it, so a step
+  on them can only teach what is common to all the text (general style and common names). Random grouping is therefore a
+  control for whether gains come from the windows being related.
+- **No overlap between windows of a group.** A shared token would let a window's step contain part of the window's own
+  text.
+- **Random group size.** At deployment, the amount of new text varies. Training with several group sizes keeps the model
+  from depending on one fixed amount. Groups of size 1 also keep training the plain model.
+- **Learned step sizes.** The best step size differs between matrices and changes as the model trains.
 
-### Two passes, exact for any depth
+## 6. Computing the objective exactly with two passes
 
-1. **Pass 1, at θ, no cross terms.** Run forward on all sequences and record, for every plastic matrix, its inputs U_j and outputs. Take `autograd.grad(Σ_j l_j, outputs)` to get D_j.
-   - Sequences don't interact in pass 1, so D_j is sequence j's own error signal.
-   - The pass-1 loss is the plain term, so it's free.
-2. **Per-sequence gradients.**
-   - `g_j = einsum('bto,bti->boi', D, U)`, shape (B, out, in).
-   - Group totals `S_g = Σ_{j∈g} g_j`.
-   - Leave-one-out `loo_i = S_{g(i)} − g_i`.
-   - Per-sequence weights `W_{-i} = W − η·loo_i`.
-3. **Pass 2.** Run every sequence through the model with its own plastic weights W_{-i}. Then run the same with `W − η·S_{π(g)}` for the unrelated-query term.
+The objective looks like it needs a separate model copy for each window. It can instead be computed exactly with two
+passes over the batch.
 
-**Claim:** pass 2's output for sequence i equals `f(θ_{-i}; x_i)` **exactly**, for any depth.
+**Gradient of one plastic matrix.** A plastic matrix $W$ (size out $\times$ in) is applied to each token separately:
+$y_{j,t} = W u_{j,t}$, where $u_{j,t}$ is its input at token $t$ of window $j$. Let
+$\delta_{j,t} = \partial \ell_j / \partial y_{j,t}$ be the gradient of the window's loss with respect to that output.
+Stack them into $U_j \in \mathbb{R}^{T \times \text{in}}$ (rows $u_{j,t}^\top$) and
+$D_j \in \mathbb{R}^{T \times \text{out}}$ (rows $\delta_{j,t}^\top$). The gradient of window $j$'s loss is a sum of
+outer products over its tokens:
 
-- θ_{-i} changes each plastic matrix by exactly `−η·loo_i`, with every quantity computed at θ in pass 1.
-- Pass 2 applies the changed matrices in order, so later layers see inputs that already went through the changed earlier layers.
+$$\nabla_W \ell_j = \sum_{t=1}^{T} \delta_{j,t} \, u_{j,t}^\top = D_j^\top U_j.$$
 
-This holds for plain SGD, or SGD with fixed Kronecker-factored preconditioning. It does **not** hold for Adam-style per-element scaling.
+**Pass 1.** Run all $B$ windows through the model at $\theta$. For every plastic matrix, record the inputs $U_j$, and get
+the output gradients $D_j$ from one backward pass of $\sum_j \ell_j$. The windows don't interact in this pass, so $D_j$
+contains window $j$'s own gradient only. Pass 1 also gives $\ell_j(\theta)$, which is the plain term.
 
-### What the outer gradient flows through (flag `--grad_mode`)
+**Pass 2.** Run every window $i$ through the model again, with each plastic matrix replaced by its stepped version
 
-| mode | U (keys) | D (values) | the model learns to... | cost |
-|---|---|---|---|---|
-| `first_order` | detached | detached | read updates | cheapest |
-| `keys` (**default**) | with graph | detached | read + where to write | no second derivatives |
-| `exact` | with graph | `create_graph=True` | read + where + what to write | double backward |
+$$W_m - \eta_m \, c_{A_i} \sum_{j \in A_i} D_{m,j}^\top U_{m,j},$$
 
-### Test time (deployment)
+where $A_i$ is the set of windows in window $i$'s step (its group-mates for the cross term, the other group for the
+unrelated term), and $U_{m,j}$, $D_{m,j}$ are the pass-1 inputs and output gradients of matrix $W_m$.
 
-Given new text, split into windows of T+1 tokens:
+**Why this is exact for any depth.** One SGD step computes every gradient at $\theta$, so the stepped parameters
+$\theta_{A_i}$ are fully determined by pass 1. Pass 2 is then an ordinary forward pass of the model with parameters
+$\theta_{A_i}$. When an earlier plastic matrix is changed, the later layers in pass 2 see the changed inputs, as they
+should.
 
-1. Run forward and backward at the current weights, with the same loss normalization as training.
-2. Update `W ← W − η·Σ_windows ∇_W l` for the plastic matrices only.
-3. Score later text with the new weights. The consolidated text doesn't need to be in context.
+## 7. The step as linear attention
 
-That's plain SGD. It equals the training rule for a "group" made of the new windows.
+Take one plastic matrix and an input $u$ at some token of window $i$ in pass 2. Applying the stepped matrix gives (with
+$c_A = 1$ for readability)
 
-### Scaling notes (not needed tonight)
+$$\left(W - \eta \sum_{j \in A} D_j^\top U_j\right) u \;=\; W u \;-\; \eta \sum_{j \in A} \sum_{t=1}^{T} \delta_{j,t} \left(u_{j,t}^\top u\right).$$
 
-The per-sequence materialized form costs memory of B × (plastic params). That's fine at toy scale: 3 blocks × 786K params × 32 sequences ≈ 75M floats.
+The second term is linear attention with no softmax and no normalization (Irie, Csordás and Schmidhuber 2022):
 
-At scale, use the group-total form:
+- the query is the current input $u$;
+- the keys are the inputs $u_{j,t}$ that the windows in the step gave to this matrix in pass 1;
+- the values are the output gradients $\delta_{j,t}$ of those windows.
 
-```
-Y_i = U_i (W − η S_g)^T + η (U_i U_i^T) D_i
-```
+So in-batch learning is a form of attention across the windows of a batch, applied at every plastic matrix. This is
+what puts the learner inside the computation the loss is differentiated through, as attention over the context does for
+ICL.
 
-This is one extra matmul plus a T × T self-term per sequence. Memory becomes one S_g per group.
-
----
-
-## 4. Holes and their mitigations
-
-Build the mitigations in from the start.
-
-1. **Amount of data.** Training always sums over G−1 group-mates; deployment might be 1 window or 100.
-   - Randomize G every step: G ∈ {1, 2, 4, 8}, with K = B/G groups. G = 1 means "no update," which also keeps the base model good.
-   - Test amounts never seen in training (16, 32).
-   - Compare `--norm sum` vs `mean`.
-2. **Only one step is ever trained.** A lifetime is many consolidation steps at drifting weights.
-   - Not fixed tonight. **Measure it** (composition eval, §6).
-3. **Damage to unrelated text.** The cross term alone rewards helping related text and never punishes hurting other text. That's why the unrelated-query term exists. Run one ablation without it to see the damage.
-4. **Leakage.**
-   - Windows in a group must not overlap. Require start gaps ≥ T+1. Adjacent windows also leak: a window's last target is the next window's first input.
-   - Dedupe identical windows within a group.
-   - **Test:** perturbing sequence i's *targets* must not change sequence i's cross-objective logits.
-5. **Shared-direction exploit (`exact` mode).** The model could put a sequence-independent component into every δ. The sum over group-mates then turns it into a free shift whose size depends on G.
-   - Detect it: log the mean cosine between per-sequence gradients g_j of **different** groups. It should be ≈ 0; flag anything above 0.1.
-   - Randomized G and the unrelated term both discourage it.
-6. **Capacity.** The cross term is linear attention, not softmax. Expect weaker exact recall than ICL; that's inherent.
-7. **Memory/compute.** It's fine at toy scale. Log step time and peak memory.
-8. **Only topic adaptation.** The easiest gain from a related update is shifting toward the file's style. Measure **specifics** separately: identifier characters (§6).
+Other methods connect the examples of a batch with softmax attention over activations (Non-Parametric Transformers,
+TRIME, Memorizing Transformers, In-Context Pretraining). A softmax over stored items can't be folded into a fixed-size
+weight matrix, so those methods act like a larger context. The sum above can be folded into $W$ exactly. What the model
+learns to use is therefore a real weight update, and at deployment it is applied as an ordinary SGD step.
 
----
+**Three ways to write the same step.** For the cross term, the stepped matrix of window $i$ can be written in three
+equivalent ways, which give the same numbers:
 
-## 5. Implementation plan (in this repo)
+1. **A weight copy per window.** Build $W - \eta \sum_{j \in A} D_j^\top U_j$ for every window.
+2. **Attention over the group-mates' tokens.** The formula above, with keys and values from the $(G-1)T$ tokens of the
+   group-mates.
+3. **The group's summed gradient minus the window's own part.** Let $S_k = \sum_{j \in \mathcal{G}_k} D_j^\top U_j$ be
+   the summed gradient of group $k$. Then
+   $$\left(W - \eta \left(S_{g(i)} - D_i^\top U_i\right)\right) u \;=\; \left(W - \eta S_{g(i)}\right) u \;+\; \eta \sum_{t=1}^{T} \delta_{i,t} \left(u_{i,t}^\top u\right).$$
+   This needs one stepped matrix per group, plus an attention over the window's own $T$ tokens. The second term exactly
+   cancels window $i$'s contribution to $S_{g(i)}$, so window $i$'s gradient has no effect on its own prediction.
 
-Keep this project's code in its own folder. Don't modify the TTT-E2E files or `train.py`.
+For the unrelated term, every window of group $k$ uses the same matrix $W - \eta S_{\pi(k)}$.
 
-```
-inbatch/                               this project
-  data.py                           pycode with file boundaries, split by file, group sampler, fixed eval sets
-  model.py                          LM wrapper: forward with per-sequence plastic weights; pass-1 forward that records U and outputs
-  objective.py                      in-batch loss (leave-one-out, unrelated term, grad modes, G sampling), consolidate()
-  train.py                          training loop, modeled on ../train.py (resume, wandb, ckpt, cosine schedule)
-  evaluate.py                       the deployment protocol (§6)
-  tests/check_exact.py              float64 exactness and leakage tests
-scripts/make_pycode_files.py        dataset with file boundaries and paths
-docs/IN_BATCH_LEARNING.md                 copy of this handoff
-docs/IN_BATCH_LEARNING_RESULTS.md         results, decisions, open questions
-```
+## 8. What the training gradient flows through
 
-Run as `python -m inbatch.train ...` from the repo root. Use a separate wandb project: `continual-context-learning-inbatch`.
+The loss $L$ depends on $\theta$ in two ways. It depends on $\theta$ directly, through the forward passes. It also depends
+on $\theta$ through the step, because the keys $U_j$ and the values $D_j$ are themselves computed from $\theta$ in pass 1.
+How much of the second dependence the training gradient follows is a choice, with three options. For one window that
+reads the step of one group-mate, they differ in which parts of that step the training gradient reaches:
 
-### Reuse from the repo
+| Option | Keys $U_j$ | Values $D_j$ | What the model can learn |
+|---|---|---|---|
+| `first_order` | treated as constants | treated as constants | how to use an update it is given |
+| `keys` (default) | the gradient flows through them | treated as constants | also where in the input space an update is written |
+| `exact` | the gradient flows through them | the gradient flows through them | also what is written |
 
-- `architecture/layers.py`:
-  - `LM`, `Block`, `Attention`, `RMSNorm`, `FeedForward`.
-  - `Block.forward(x, fast_weights=...)` already runs `ff_layer` with per-sequence weights `(w_1, w_2, w_3)`, each (B, out, in). That's pass 2 for MLP-only plastic matrices.
-- `architecture/config.py`: `ModelConfig`.
-- Use full attention (`window_size=None`). Build the model with `use_flex=False`, because pass 2 needs ordinary autograd. Try `torch.compile` later, only if needed.
-- `scripts/job.sh` and `scripts/submit.sh` (frozen code copy, requeue on preemption). Follow the README for how runs are submitted.
-- `data.load_tokens` style caching.
+The value of the loss is the same with all three options. Only its gradient differs. The values $D_j$ are gradients, so
+the `exact` option needs second derivatives, which makes it the most expensive.
 
-### Data: `scripts/make_pycode_files.py`
+**To first order in the step size, the three options differ only in strength.** Let $g_j$ be window $j$'s gradient with
+respect to the plastic matrices, and $\langle g_i, g_j \rangle$ the sum of the elementwise products of two such gradients
+over all plastic matrices. Expanding each loss of the cross term to first order in $\eta$ (with one $\eta$ for all
+matrices, for readability) gives
 
-`pycode.txt` lost its file boundaries (files were joined with `\n\n`), so build a new dataset with boundaries.
+$$L_{\text{cross}} \approx L_{\text{plain}} - \frac{\eta}{B} \sum_{i=1}^{B} \; \sum_{j \in \mathcal{G}_{g(i)} \setminus \{i\}} \langle g_i, g_j \rangle.$$
 
-1. Use the same file collection and filters as `scripts/make_pycode.py`.
-2. Strip non-ASCII **per file**, before joining.
-3. Save:
-   - the joined text;
-   - per file: (start, end) offsets, package name, and relative directory.
-4. Tokenize the same way (sorted characters plus a padding token).
+So, to first order, the cross term rewards group-mates whose gradients point in the same direction. The `exact` option
+gives the gradient of this expression. The `first_order` option gives exactly half of it, in the same direction. The
+reason is that every pair of group-mates appears twice in the sum, once with each window reading the other's step. The
+`first_order` option follows only the reading window's side of each appearance, but the two appearances together cover
+both windows of the pair. The `keys` option lies in between. The options differ in more than strength only when the step
+changes the loss by a lot, where the higher-order terms of the expansion matter.
 
-Notes:
+With the `exact` option there is a possible exploit. The model could add the same component to every output gradient
+$\delta_{j,t}$, whatever the window. The sum over group-mates would then turn that component into an extra shift whose
+size grows with $G$, unrelated to the content of the group-mates. To detect this, we track the cosine similarity
+between the gradients of windows in different groups, which should stay near 0.
 
-- `make_pycode.py` needs the 20 packages it lists. Use the lm_playground venv if it's available. Otherwise use stdlib plus whatever is installed, and record the file list.
-- This is a new dataset either way. Only compare models trained on it with each other.
-- **Split by file, not by offset:** 98% train files, 2% held-out files (seeded).
-- Split the held-out files into a **tuning** half (for choosing deployment η) and a **report** half.
+## 9. Deployment: consolidation
 
-### Group sampler (`--group_by`)
+Given new text, consolidation works as follows:
 
-- `file` (**default**): pick a file with probability proportional to its length. Requires length ≥ G·(T+1) + gaps. Sample G non-overlapping windows with start gaps ≥ T+1.
-- `package`: G windows from G different files of the same package directory. Use it later, for transfer.
-- `random`: G windows from G random files. **Run it as a full arm, not just a control** (see §1, "Same file vs. random groups").
-- **The baseline uses the same `file` group stream** with the plain loss only, so both see the same token distribution.
+1. Split the text into windows of the same length as in training. Call this set of windows $A$.
+2. Run pass 1 on $A$ at the current parameters $\theta$.
+3. Replace $\theta$ by $\theta_A$. This is one plain SGD step on the plastic matrices, with the trained step sizes
+   $\eta_m$ and the same normalization $c_A$ as in training.
+4. Predict later text with the new parameters. The consolidated text doesn't need to be in the context.
 
-### Objective pseudocode (`inbatch/objective.py`)
+This is the training step for a group made of the new windows. The model was trained to benefit from exactly this rule,
+so the rule at deployment must match training in every detail: the same plastic matrices, the same step sizes, the same
+normalization, and plain SGD with no momentum, Adam scaling or clipping. The linear-attention form of section 7 also
+depends on the step being a sum of outer products, which plain SGD gives and Adam's per-entry scaling does not.
 
-```python
-# x, y: (B, T); B = K*G; sequence b is in group b // G. Sample G per step from --G_choices (default 1,2,4,8).
-logits1, rec = model.forward_record(x)                      # rec per plastic block: u=(B,T,d), z=(B,T,hid), a1, a2, o
-l1 = ce(logits1, y, reduction='none').view(B, T).mean(1)     # l_j(θ), (B,)
-outs = [a1, a2, o of every plastic block]
-D = torch.autograd.grad(l1.sum(), outs, create_graph=(grad_mode == 'exact'), retain_graph=True)
-for each plastic matrix m (input U_m: u for lin_1/lin_2, z for lin_3; output-grad D_m):
-    U_m = U_m.detach() if grad_mode == 'first_order' else U_m
-    g = torch.einsum('bto,bti->boi', D_m, U_m)               # = ∇_W l_b, exact per sequence
-    S = g.view(K, G, *g.shape[1:]).sum(1)                    # group totals
-    loo = S.repeat_interleave(G, 0) - g                      # sum over the OTHER members of b's group
-    other = S[perm].repeat_interleave(G, 0)                  # whole other group (perm: derangement of K groups; skip if K == 1)
-    if norm == 'mean': loo, other = loo / max(G - 1, 1), other / G
-    W_loo[m]   = W_m - eta_m * loo                           # (B, out, in)
-    W_unrel[m] = W_m - eta_m * other
-loss_cross = ce(model.forward_fast(x, W_loo), y).mean()
-loss_unrel = ce(model.forward_fast(x, W_unrel), y).mean()
-loss = (w_plain * l1.mean() + w_cross * loss_cross + w_unrel * loss_unrel) / (w_plain + w_cross + w_unrel)
-```
+Over a long deployment the model takes many steps in sequence:
+$\theta \to \theta_{A_1} \to (\theta_{A_1})_{A_2} \to \dots$, each one at the current parameters. Training only ever
+covers a single step from $\theta$.
 
-- `eta_m = exp(log_eta_m)`, one learnable scalar per plastic matrix.
-  - `--eta_init 0.1`, `--eta_learn` (default on).
-  - Log all η values, plus the relative update size `||η·loo|| / ||W||`.
-- Default weights: `w_plain = w_cross = w_unrel = 1`.
-- **Log each loss term separately.** `plain − cross` is the in-training benefit of the update; `unrel − plain` is the in-training damage.
-- `consolidate(model, windows, eta_mult)` for deployment: one plain SGD step on the plastic matrices with the same normalization. Implement it two ways and test that they agree:
-  - with ordinary `autograd.grad` on the parameters;
-  - through the same einsum path as training.
+## 10. How we test it
 
-### Training defaults
+**Comparison model.** The plain model is trained on the same grouped data with only the plain term. It has no trained
+step size, so it gets a grid of step sizes at deployment.
 
-Same as the repo's `train.py`:
+**Held-out text.** Whole repositories are held out of training. Their files are split into tuning files, used to choose
+step sizes, and report files, used for the reported numbers.
 
-- seq_len 256, embed 256, 6 layers, 4 heads, hidden ×4;
-- batch 32, AdamW lr 1e-3, β2 0.95, grad clip 1.0, cosine schedule with 10% warmup;
-- 5,000 steps, float32 (TF32 off, like `train.py`).
+**Write and read windows.** For each held-out file:
 
-Plastic matrices: top 3 blocks' MLPs (`--plastic_blocks 3`).
+- the write windows are $n_A$ windows of the file that the model consolidates, with $n_A \in \{1, 2, 4, 8, 16\}$;
+- the read windows are 4 other windows of the same file. They are never in the context and never in the step.
 
-### Tests (`inbatch/tests/check_exact.py`, float64, tiny config: embed 32, 2 layers, T 16, B 6, G 3)
+No two of these windows overlap. Training groups have at most 7 group-mates, so $n_A = 16$ tests an amount of text the
+model was never trained on.
 
-1. **Exactness.** For each i, build θ_{-i} explicitly:
-   - loop over group-mates, take separate backward passes, sum the parameter gradients, and apply them to a copy of the model;
-   - run an ordinary forward.
+**Measures.** Each measure is a change in mean loss, after the step minus before. A negative number means the step
+helped.
 
-   The pass-2 logits must match to ~1e-10. Do this for every `grad_mode`'s forward value, and for the unrelated-query weights.
-2. **Gradient.** In `exact` mode, ∂L/∂θ must match autograd through the explicit-copy construction (e.g. `torch.func.functional_call`).
-3. **Leakage.**
-   - Changing sequence i's targets y_i must not change sequence i's cross logits.
-   - It must change its group-mates' cross logits.
-   - It must change nothing in other groups' cross logits, except through the unrelated term of the group that uses it.
-4. **Sampler.** Windows in a group don't overlap and have start gaps ≥ T+1. Held-out files never appear in training.
-5. **Deployment.** `consolidate` matches the training rule: consolidating on group-mates and then scoring sequence i equals the cross logits.
+- $\Delta_{\text{same}}$: on the read windows of the same file.
+- $\Delta_{\text{pkg}}$: on windows of other held-out files in the same directory (transfer to related files).
+- $\Delta_{\text{unrel}}$: on windows of unrelated held-out files (damage to other text).
+- Identifier tokens: $\Delta_{\text{same}}$ restricted to the tokens of the read windows that belong to identifiers
+  (names of variables, functions, classes and so on) which also appear in the write windows. We report it for all such
+  identifiers, and separately for the ones that are rare in the training files (they occur in fewer than 0.5% of the
+  training files). The rare ones measure whether the model learned specific facts about the file, as opposed to
+  adapting to its general style.
+- Base loss: the loss of the read windows with no step at all. In-batch training should not make it much worse.
 
-Also run a short smoke training run (30 steps) of every configuration before submitting real runs.
+**Step size at deployment.** For in-batch models, the step size is the trained $\eta_m$ times a multiplier from a grid.
+For the plain model, it is one absolute value from a grid, used for all plastic matrices. Each model's setting is chosen
+on the tuning files and reported on the report files.
 
----
+**Many steps in sequence.** Consolidate $k$ files one after another ($k \in \{1, 4, 16\}$, 4 write windows per file),
+each step at the current parameters. Then measure every file's read windows, to see how the gain depends on how many steps ago its file was
+consolidated, and measure the damage to unrelated text after all $k$ steps.
 
-## 6. Evaluation: the deployment protocol
+## 11. Limitations and open questions
 
-This is the real test. All models get the identical protocol.
-
-### Fixed eval sets (seeded, from held-out files)
-
-- **Same-file:** files long enough for `n_A` write windows + 4 read windows, all non-overlapping (gaps ≥ T+1), with `n_A ∈ {1, 2, 4, 8, 16}`.
-- **Package transfer:** read windows from *other* held-out files of the same package. Use what's available, since held-out files are few.
-- **Unrelated:** a fixed set of windows from other held-out files.
-
-### Per eval file
-
-- Consolidate on its write windows (one step, per-file weights; batch over files as in training).
-- Measure on the read windows:
-  - `Δ_same = loss_after − loss_before`;
-  - `Δ_pkg` on package read windows;
-  - `Δ_unrel` on unrelated windows.
-- **Specifics.** Within the read windows, take the characters that belong to identifiers (regex `[A-Za-z_][A-Za-z0-9_]*`) that **also appear in the write windows** and are **rare** in the training corpus (e.g. in < 0.5% of train files). Report Δ on those characters separately. This is the "did it learn specifics or only style" number.
-- **Base quality:** loss with no update, compared with the baseline.
-
-### Step size
-
-- In-batch models: the trained η times `{0.25, 0.5, 1, 2, 4}`.
-- Baseline (no trained η): an absolute grid `{0.003, 0.01, 0.03, 0.1, 0.3, 1}`, applied to all plastic matrices.
-- **Choose each model's best setting on the tuning files** (by `Δ_same` subject to `Δ_unrel ≤` the baseline's at its chosen setting, or report the trade-off curve). **Report on the report files.**
-
-### Composition
-
-- Consolidate files f1…fk one after another, each step at the current weights, with k ∈ {1, 4, 16}.
-- Then score the read windows of every file, giving retention as a function of how many steps ago the file was consolidated.
-- Score unrelated damage after k steps.
-
-### Amount extrapolation
-
-`n_A` = 16 is beyond the trained group sizes (max 7 group-mates).
-
-### ICL ceiling (optional, only if cheap)
-
-A seq_len 512 model scoring a read window with one write window in context. Skip it tonight unless everything else is done.
-
-Report means ± std over seeds, and keep per-file numbers in the results JSON.
-
----
-
-## 7. Runs, in priority order
-
-Measure step time first. The in-batch step should cost about 2–3× a plain step (pass 1 + pass 2 + unrelated pass).
-
-**Phase 0 (do first): code and tests.** Data builder, sampler, objective, `consolidate`, evaluation, tests, smoke runs. Don't submit real runs until the exactness and leakage tests pass.
-
-**Phase 1 (main comparison, 3 seeds each, 5k steps):**
-
-| name | objective |
-|---|---|
-| `M0_plain` | plain loss only (same grouped data stream) |
-| `M1_file` | in-batch, `--grad_mode keys`, G ∈ {1, 2, 4, 8}, unrelated term on, sum norm, `--group_by file` |
-| `M1_random` | same as `M1_file`, but `--group_by random` |
-
-Also run `M0_plain_long`: the plain loss for the same wall-clock time as M1 (compute-matched), 1 seed.
-
-**Phase 2 (ablations, 1 seed each; add seeds where something looks real):**
-
-| name | change from M1_file | question |
-|---|---|---|
-| `A_fo` | `--grad_mode first_order` | Does learning *where to write* matter? |
-| `A_exact` | `--grad_mode exact` | Does learning *what to write* add more, or trigger the exploit? |
-| `A_no_unrel` | `w_unrel 0` | How much damage without the penalty? |
-| `A_fixedG8` | G = 8 always | Does randomizing G help amount extrapolation? |
-| `A_mean` | `--norm mean` | Normalization vs extrapolation |
-| `A_all_blocks` | `--plastic_blocks 6` | More plastic matrices |
-
-**Phase 3 (only if Phase 1 is positive):**
-
-- 20k steps, `M0_plain` vs `M1_file`;
-- `--group_by package` training;
-- a `--group_by` mix of file and package.
-
----
-
-## 8. How to read the results
-
-**Success (Phase 1)** needs all four:
-
-1. At each model's best deployment η (tuned on tuning files), M1's `Δ_same` is clearly more negative than M0's: outside the seed spread, ideally ≥ 1.5× the improvement.
-2. `M1_file` beats `M1_random` on `Δ_same`, and especially on identifier characters.
-3. M1's `Δ_unrel` is no worse than M0's at their chosen settings.
-4. M1's base loss (no update) is within ~2% of M0's.
-
-**Strong success:** the advantage is largest on **identifier characters** (specifics), and it holds on package transfer, at n_A = 16, and over k = 4 sequential steps.
-
-**Red flags:**
-
-- the gain only appears at the trained amount of data;
-- damage to unrelated text;
-- cross-group gradient cosine > 0.1;
-- base loss much worse;
-- `M1_random` ≈ `M1_file` (the gains don't come from relatedness).
-
-**Expected failure points** (say so plainly if they happen): amount extrapolation (hole 1) and composition over many steps (hole 2).
-
----
-
-## 9. Deliverables by morning
-
-- Code in `inbatch/`, the data builder script, and passing tests (with the test log).
-- `docs/IN_BATCH_LEARNING_RESULTS.md`:
-  - a table of all runs with base loss, `Δ_same`, `Δ_pkg`, `Δ_unrel`, identifier-character Δ, best η, step time and peak memory;
-  - curves of Δ vs n_A and retention vs k;
-  - a short "what this means" section;
-  - **a log of every decision you made that this handoff didn't specify.**
-- Copy this file to `docs/IN_BATCH_LEARNING.md`.
-- Commit to a branch, not main. Don't push unless told to.
-
-## 10. Out of scope tonight
-
-- Anything from the TTT-E2E variants (sliding windows, inner loops within a sequence).
-- Changing the deployment rule away from plain SGD (no Adam, no clipping unless it's in training too).
-- Synthetic data, distillation targets.
-- Attention matrices as plastic matrices (later).
-- Larger models or other datasets (later).
-
-## 11. Open questions for the user
-
-Don't block on these: pick a default, note it, move on.
-
-- Plastic matrices: MLPs only vs. all linear maps; top half vs. all blocks.
-- Sum vs. mean normalization as the long-term choice.
-- Is same-file grouping the right notion of "related," or should package/retrieval grouping be the main one?
-- Should the unrelated-query term be weighted to reflect deployment, where most later text is unrelated?
+- **One step.** Training covers a single step from $\theta$. A long deployment takes many steps, at parameters that keep
+  drifting.
+- **Capacity.** The step acts like linear attention with no softmax. We expect weaker exact recall than ICL.
+- **What counts as related.** Same-file grouping is the default. Directory grouping, or grouping by retrieval, may be a
+  better notion of related text.
+- **Which matrices are plastic.** The MLPs of the top half of the blocks by default. All blocks, and the attention
+  projections, are options.
+- **Sum or mean normalization.** It is still open which one should be the long-term choice.
+- **Weight of the unrelated term.** At deployment most later text is unrelated to the consolidated text, which may call
+  for a larger weight.
 
 ## References
 
-- Irie, Csordás & Schmidhuber 2022, The Dual Form of Neural Networks Revisited: https://arxiv.org/abs/2202.05798
+- Irie, Csordás and Schmidhuber 2022, The dual form of neural networks revisited: https://arxiv.org/abs/2202.05798
 - von Oswald et al. 2023, Transformers learn in-context by gradient descent: https://arxiv.org/abs/2212.07677
-- Chan et al. 2022, Data distributional properties drive emergent ICL: https://arxiv.org/abs/2205.05055
-- Raventós et al. 2023, Pretraining task diversity and the emergence of ICL: https://arxiv.org/abs/2306.15063
-- Allen-Zhu & Li 2024, Physics of LMs 3.1 (storage vs extraction; celebrity helps minority): https://arxiv.org/abs/2309.14316
-- Yang et al. 2024, Anticipatory recovery: https://arxiv.org/abs/2403.09613
-- Kim et al., Knowledge entropy decay: https://arxiv.org/abs/2410.01380
-- Dohare et al. 2024, Loss of plasticity: https://www.nature.com/articles/s41586-024-07711-7
-- Tirumala et al. 2022, Memorization without overfitting: https://arxiv.org/abs/2205.10770
+- Finn et al. 2017, Model-agnostic meta-learning (MAML): https://arxiv.org/abs/1703.03400
+- Chan et al. 2022, Data distributional properties drive emergent in-context learning: https://arxiv.org/abs/2205.05055
+- Raventós et al. 2023, Pretraining task diversity and the emergence of in-context learning: https://arxiv.org/abs/2306.15063
+- Allen-Zhu and Li 2024, Physics of language models 3.1 (knowledge storage and extraction): https://arxiv.org/abs/2309.14316
+- Cohen et al. 2024, RippleEdits (edits that don't carry over to implications): https://arxiv.org/abs/2307.12976
+- Kim et al. 2024, Knowledge entropy decay during pretraining: https://arxiv.org/abs/2410.01380
+- Dohare et al. 2024, Loss of plasticity in deep continual learning: https://www.nature.com/articles/s41586-024-07711-7
 - Shi et al. 2024, In-Context Pretraining: https://arxiv.org/abs/2310.10638
-- Zhong et al. 2022, TRIME (in-batch memory): https://arxiv.org/abs/2205.12674
+- Zhong et al. 2022, TRIME (training language models with memory augmentation): https://arxiv.org/abs/2205.12674
 - Kossen et al. 2021, Non-Parametric Transformers: https://arxiv.org/abs/2106.02584
-- Cohen et al. 2024, RippleEdits: https://arxiv.org/abs/2307.12976
-- Padmanabhan et al. 2023, Propagating knowledge updates via distillation: https://arxiv.org/abs/2306.09306
-- Eyuboglu et al. 2025, Cartridges: https://arxiv.org/abs/2506.06266
-- Finn et al. 2017, MAML: https://arxiv.org/abs/1703.03400

@@ -17,6 +17,26 @@ for args in "--objective plain" "--objective inbatch" "--group_by random" "--gro
     grep -E "^step|parameters|Error|error" $SMOKE.$name.log
     grep -E "mean_step_time|peak_mem" $SMOKE/$name/results.json
 done
+# the token data (scripts/make_pycode_tokens.py) at the size of the new runs, every form of the step, the fused loss
+tok="--data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64"
+for args in "--objective plain" "--form chunkwise" "--form attention" "--form attention_naive" "--form copies" \
+            "--grad_mode exact --G_choices 8" "--fused_loss" "--grad_mode exact --G_choices 8 --fused_loss" \
+            "--plastic_blocks 6 --plastic_attention" "--plastic_blocks 6 --plastic_attention --grad_mode exact --G_choices 8" \
+            "--plastic_attention --form attention"; do
+    name=tok_$(echo $args | tr ' ' '_' | tr -d '-')
+    echo "===== inbatch.train $tok $args"
+    python -m inbatch.train $tok $args --run_name $name $common --no_eval > $SMOKE.$name.log 2>&1 || { fail=1; echo "FAILED, see $SMOKE.$name.log"; }
+    grep -E "^step|parameters|Error|error" $SMOKE.$name.log
+    grep -E "mean_step_time|peak_mem" $SMOKE/$name/results.json
+done
+echo "===== evaluation of a smoke model on the token data"
+python -m inbatch.evaluate --run_dir $SMOKE/tok_form_chunkwise 2>&1 | grep -E "wrote|Error" || fail=1
+python -c "
+import json; e = json.load(open('$SMOKE/tok_form_chunkwise/eval.json'))
+print('eta', e['eta']); print('base', e['base_tune'], e['base_report'])
+r = e['report']['x1'].get('4')
+print('x1 4', {k: round(r[k], 4) for k in ('same', 'unrel', 'pkg', 'ident', 'ident_shared')}, r['n_files'], r['n_ident_chars'])
+" || fail=1
 echo "===== evaluation of a smoke model"
 /usr/bin/time -v python -m inbatch.evaluate --run_dir $SMOKE/objective_inbatch 2>&1 | grep -E "wrote|Elapsed|Maximum resident|Error" || fail=1
 python -c "

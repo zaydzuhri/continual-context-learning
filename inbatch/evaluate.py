@@ -1,4 +1,4 @@
-# the deployment protocol of in-batch learning (docs/IN_BATCH_LEARNING.md section 6): consolidate held-out text with one
+# the deployment protocol of in-batch learning (docs/IN_BATCH_LEARNING.md section 10): consolidate held-out text with one
 # plain SGD step on the plastic matrices, then score other text that is no longer in context.
 #   python -m inbatch.evaluate --run_dir $SCRATCH/continual-context-learning/inbatch_runs/<run>   (train.py calls run_all)
 # for every held-out file (tune and report splits, separately):
@@ -24,8 +24,11 @@ from .objective import consolidate, group_grads, apply_step
 N_A = (1, 2, 4, 8, 16)
 N_READ, N_PKG, N_UNREL = 4, 4, 8
 # the handoff's grids, refined to steps of sqrt(2) where the optima are
-MULTS = (0.25, 0.35, 0.5, 0.7, 1, 1.4, 2, 2.8, 4)
-ABS_ETAS = (0.003, 0.01, 0.03, 0.1, 0.14, 0.2, 0.3, 0.4, 0.57, 0.8, 1.0, 1.4, 2.0, 2.8, 4.0) # (> 1: well-trained plain models)
+# (< 0.25: matching the small damage of the plain models on the token data)
+MULTS = (0.03, 0.06, 0.09, 0.125, 0.18, 0.25, 0.35, 0.5, 0.7, 1, 1.4, 2, 2.8, 4)
+# (> 1: well-trained character-level plain models; < 0.003: the plain models on the token data, where 0.003 already hurts)
+ABS_ETAS = (1e-5, 3e-5, 1e-4, 2e-4, 4e-4, 7e-4, 0.001, 0.0014, 0.002, 0.003, 0.01, 0.03, 0.1, 0.14, 0.2, 0.3, 0.4, 0.57, 0.8,
+            1.0, 1.4, 2.0, 2.8, 4.0)
 CHAIN_K = (1, 4, 16)
 N_CHAINS, CHAIN_N_A = 16, 4
 RARE = 0.005
@@ -55,8 +58,7 @@ def eval_files(fd, split, T, seed):
         pkg = [rand_window(g) for g in pick(mates, N_PKG)] if mates else []
         unrel = [rand_window(g) for g in [others[i] for i in torch.randperm(len(others), generator=gen)[:N_UNREL].tolist()]]
         # identifiers: spans in the file, as target indices of the read windows (target t of a window at s is token s+1+t)
-        text = fd.file_text(f)
-        spans = [(m.start() + s0, m.end() + s0, m.group()) for m in IDENT.finditer(text)]
+        spans = fd.ident_spans(f)
         in_read = [[(max(a, s + 1) - (s + 1), min(b, s + T + 1) - (s + 1), nm) for a, b, nm in spans if a < s + T + 1 and b > s + 1]
                    for s in read]
         masks = {}
@@ -80,14 +82,15 @@ def eval_files(fd, split, T, seed):
 
 def windows(fd, starts, T, device):
     idx = torch.tensor(starts)[:, None] + torch.arange(T + 1)
-    w = fd.tokens[idx]
+    w = fd.tokens[idx].long()
     return w[:, :-1].to(device), w[:, 1:].to(device)
 
 
 @torch.no_grad()
 def position_losses(model, x, y, W=None):
     logits = model(x, W=W)
-    return F.cross_entropy(logits.transpose(1, 2), y, reduction='none') # (B, T)
+    B, T, V = logits.shape
+    return F.cross_entropy(logits.reshape(B * T, V), y.reshape(B * T), reduction='none').view(B, T)
 
 
 def settings_of(model):
@@ -198,15 +201,26 @@ if __name__ == '__main__':
     p.add_argument('--run_dir', required=True)
     p.add_argument('--data_dir', default=os.path.join(os.environ.get('SCRATCH', '.'), 'continual-context-learning', 'data'))
     p.add_argument('--out', default='eval.json')
+    p.add_argument('--data_name', default=None, help="default: the run's training data")
+    p.add_argument('--plastic_blocks', type=int, default=None, help="default: the run's. another number only for plain "
+                   "models (their step sizes aren't trained: the absolute grid)")
+    p.add_argument('--plastic_attention', action='store_true', help="also the attention projections plastic (default: the "
+                   "run's). only for plain models, like --plastic_blocks")
     a = p.parse_args()
     from architecture.config import ModelConfig
     with open(os.path.join(a.run_dir, 'config.json')) as f:
         saved = json.load(f)
     torch.set_float32_matmul_precision('highest')
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    fd = FileData(a.data_dir)
-    model = InBatchLM(ModelConfig(**saved['model']), plastic_blocks=saved['args']['plastic_blocks']).to(device)
-    model.load_state_dict(torch.load(os.path.join(a.run_dir, 'model.pt'), map_location=device))
+    fd = FileData(a.data_dir, a.data_name or saved['args'].get('data_name', 'pycode_files'))
+    run_attention = saved['args'].get('plastic_attention', False)
+    model = InBatchLM(ModelConfig(**saved['model']), plastic_blocks=a.plastic_blocks or saved['args']['plastic_blocks'],
+                      plastic_attention=a.plastic_attention or run_attention).to(device)
+    state = torch.load(os.path.join(a.run_dir, 'model.pt'), map_location=device)
+    if (a.plastic_blocks and a.plastic_blocks != saved['args']['plastic_blocks']) or (a.plastic_attention and not run_attention):
+        assert saved['args']['objective'] == 'plain', 'other plastic matrices: only for plain models'
+        del state['log_eta']
+    model.load_state_dict(state, strict='log_eta' in state)
     res = run_all(model, fd, saved['model']['seq_len'], saved['args']['norm'], device)
     with open(os.path.join(a.run_dir, a.out), 'w') as f:
         json.dump(res, f)

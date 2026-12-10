@@ -1,7 +1,7 @@
 # the results tables of in-batch learning, from the runs' eval.json / results.json (only reads files):
 #   python -m inbatch.summarize [--runs_dir ...] [--names M0_plain M1_file ...]
 # runs are named <config>_s<seed>-<job id>; the seeds of a config are averaged (mean +- std).
-# step size selection (docs/IN_BATCH_LEARNING.md section 6), on the tune files, by the mean delta_same over n_A = 1, 2, 4, 8:
+# step size selection (docs/IN_BATCH_LEARNING.md section 10), on the tune files, by the mean delta_same over n_A = 1, 2, 4, 8:
 # - the plain model (M0, no trained eta): the best absolute eta; its delta_unrel there is the damage budget
 # - in-batch models: the best trained-eta multiplier whose delta_unrel is within the budget of the M0 of the same seed
 #   (no M0 of that seed: the mean budget). also reported: the best multiplier without the budget
@@ -18,10 +18,13 @@ SELECT_N = ('1', '2', '4', '8')
 
 
 def load(runs_dir, eval_name='eval.json'):
+    # eval_name: a comma-separated list of evaluation files, the first one a run has is used (e.g. a re-evaluation of
+    # some runs with a wider grid, then the default)
     runs = {}
     for d in sorted(glob.glob(os.path.join(runs_dir, '*'))):
-        ev, rs = os.path.join(d, eval_name), os.path.join(d, 'results.json')
-        if not (os.path.exists(ev) and os.path.exists(rs)):
+        evs = [os.path.join(d, e) for e in eval_name.split(',') if os.path.exists(os.path.join(d, e))]
+        ev, rs = (evs[0] if evs else None), os.path.join(d, 'results.json')
+        if not (ev and os.path.exists(rs)):
             continue
         name = os.path.basename(d)
         m = re.match(r'(.+)_s(\d+)(-\d+)?$', name)

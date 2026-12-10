@@ -1,6 +1,6 @@
 # In-batch learning: results (2026-12-08/09)
 
-The idea, the reasoning and the spec are in [IN_BATCH_LEARNING.md](IN_BATCH_LEARNING.md) (the handoff). This file has the
+How in-batch learning works is explained in [IN_BATCH_LEARNING.md](IN_BATCH_LEARNING.md). The original run plan and success criteria are in the handoff, [HANDOFF_IN_BATCH_LEARNING.md](HANDOFF_IN_BATCH_LEARNING.md). This file has the
 results, and a log of every decision the handoff left open. Everything is 5000 steps unless it says otherwise. The numbers
 are nats per character, on the held-out report files.
 

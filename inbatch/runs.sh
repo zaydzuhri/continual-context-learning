@@ -1,5 +1,5 @@
 #!/bin/bash
-# the runs of in-batch learning (docs/IN_BATCH_LEARNING.md section 7). submit a subset with e.g.
+# the runs of in-batch learning (the first ones from docs/HANDOFF_IN_BATCH_LEARNING.md section 7). submit a subset with e.g.
 #   grep -E "^M[01]_" inbatch/runs.sh | bash scripts/submit.sh
 # (lines "<name> <command>"; names <config>_s<seed>, inbatch/summarize.py averages the seeds of a config)
 # Phase 1: the main comparison, 3 seeds. M0 and M1_file with the same seed see exactly the same batches
@@ -69,3 +69,75 @@ P3_C_G8_exact_random_20k_s2 python -m inbatch.train --objective inbatch --group_
 P3_C_G8_exact_random_20k_s3 python -m inbatch.train --objective inbatch --group_by random --G_choices 8 --grad_mode exact --steps 20000 --seed 3
 P4_M0_plain_40k_s1   python -m inbatch.train --objective plain --steps 40000 --seed 1
 P4_M1_file_40k_s1    python -m inbatch.train --objective inbatch --group_by file --steps 40000 --seed 1
+# bf16 + torch.compile + flash attention (2026-12-09), on Ampere or newer GPUs: the same seed-1 runs as M0_plain, M1_file and
+# C_G8_exact, to check the speedups don't change the results
+#   SBATCH_OPTS="--gres=gpu:1 --constraint=ampere|lovelace|hopper"
+S_M0_plain_s1   python -m inbatch.train --objective plain --seed 1
+S_M1_file_s1    python -m inbatch.train --objective inbatch --group_by file --seed 1
+S_C_G8_exact_s1 python -m inbatch.train --objective inbatch --G_choices 8 --grad_mode exact --seed 1
+# token data (2026-12-09): pycode_tok (scripts/make_pycode_tokens.py, DeepSeek-Coder tokenizer, 413M train tokens), model
+# 384 x 6 layers (38.8M parameters with the embeddings), batch 64 x 256 tokens, 24k steps = 393M tokens (half of Chinchilla's
+# 20 tokens per parameter, ~0.95 epochs). any 40 GB+ GPU with bf16:
+#   SBATCH_OPTS="--gres=gpu:1 --constraint=40gb|80gb --time=8:00:00"   (A100 or better; the first three ran on any Ampere+ GPU)
+T_M0_plain_s1   python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective plain --seed 1
+T_M1_file_s1    python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by file --seed 1
+T_C_G8_exact_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --G_choices 8 --grad_mode exact --seed 1
+# seeds 2-3, and the random-grouping controls (groups of windows from different random files)
+T_M0_plain_s2   python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective plain --seed 2
+T_M0_plain_s3   python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective plain --seed 3
+T_M1_file_s2    python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by file --seed 2
+T_M1_file_s3    python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by file --seed 3
+T_C_G8_exact_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --G_choices 8 --grad_mode exact --seed 2
+T_C_G8_exact_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --G_choices 8 --grad_mode exact --seed 3
+T_M1_random_s1  python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by random --seed 1
+T_C_G8_exact_random_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by random --G_choices 8 --grad_mode exact --seed 1
+
+# names from here on say what the run is: <gradients>_<grouping>_<group size>_s<seed>, e.g. keys_file_mixG_s1 (keys gradients,
+# same-file groups, group size drawn from 1, 2, 4, 8), exact_file_G8_s1 (exact gradients, same-file groups of 8),
+# keys_random_mixG_s1 (random groups), plain_s1 (plain training). the T_ runs above were renamed that way on wandb
+# (2026-12-09): T_M0_plain -> plain, T_M1_file -> keys_file_mixG, T_C_G8_exact -> exact_file_G8, T_M1_random ->
+# keys_random_mixG, T_C_G8_exact_random -> exact_random_G8. their folders keep the T_ names
+
+# 2026-12-09 evening. plain models with learned step sizes (the fair control for one step size for all 9 matrices): the
+# plain weights frozen, only the 9 step sizes trained with the in-batch objective (1000 steps, from 0.001)
+plain_learnedeta_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M0_plain_s1-12152351/model.pt --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1
+plain_learnedeta_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M0_plain_s2-12152884/model.pt --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 2
+plain_learnedeta_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M0_plain_s3-12152885/model.pt --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 3
+
+# twice as long (48k steps = 786M tokens, 0.8 epochs of pycode_tok_1b: scripts/extend_pycode_tokens.py, the same held-out
+# files), one seed, evaluated on pycode_tok's held-out files and identifier counts (like the 24k runs). keys_file_G8 separates
+# the base-loss cost of exact from that of the fixed group size 8. allblocks: the MLPs of all 6 blocks plastic
+#   SBATCH_OPTS="--gres=gpu:1 --constraint=40gb|80gb --time=12:00:00"
+plain_48k_s1             python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective plain
+keys_file_mixG_48k_s1    python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by file
+keys_file_G8_48k_s1      python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by file --G_choices 8
+exact_file_G8_48k_s1     python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by file --G_choices 8 --grad_mode exact
+keys_random_mixG_48k_s1  python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by random
+keys_file_mixG_allblocks_48k_s1 python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by file --plastic_blocks 6
+# controls for the 48k plain model (after it): learned step sizes for 3 and for all 6 blocks, and its evaluation with all
+# 6 blocks plastic (one absolute step size)
+plain_learnedeta_48k_s1           python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/plain_48k_s1-12156373/model.pt --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1
+plain_learnedeta_allblocks_48k_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/plain_48k_s1-12156373/model.pt --train_eta_only --plastic_blocks 6 --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1
+eval_plain_48k_allblocks          python -m inbatch.evaluate --run_dir /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/plain_48k_s1-12156373 --data_name pycode_tok --plastic_blocks 6 --out eval_allblocks.json
+# the same step-size-only training (same-file groups) on in-batch models: on the random-group models it makes the random
+# control comparable to plain_learnedeta (their own step sizes were learned on random groups), on keys_file_mixG it checks
+# that 1000 steps of step-size-only training find step sizes as good as the ones learned during the full training
+keys_random_mixG_relearned_eta_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M1_random_s1-12152891/model.pt
+exact_random_G8_relearned_eta_s1  python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_C_G8_exact_random_s1-12152892/model.pt
+keys_file_mixG_relearned_eta_s1   python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M1_file_s1-12152352/model.pt
+# plain training on exactly the batches of the in-batch runs (same seed, grouping and group sizes), so that every data
+# order has a plain run: is a base loss difference from the batches (files per batch: 64 with random groups, 30 on average
+# with same-file groups of 1-8, 8 with same-file groups of 8) or from the in-batch objective? plain_48k_s1 already has the
+# batches of keys_file_mixG_48k_s1
+plain_random_mixG_48k_s1 python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective plain --group_by random
+plain_file_G8_48k_s1     python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective plain --group_by file --G_choices 8
+
+# 2026-12-09 night. the attention projections (query, key, value, o) take the step too, in all 6 blocks, besides the MLPs
+# (--plastic_attention). keys, same-file groups of 1-8, seed 1: the 24k run has the batches of T_M0_plain_s1 and
+# T_M1_file_s1, the 48k run those of plain_48k_s1 and keys_file_mixG_allblocks_48k_s1 (all 6 MLPs, no attention).
+# controls: the plain models with learned step sizes for the same matrices
+#   SBATCH_OPTS="--gres=gpu:1 --constraint=40gb|80gb --time=12:00:00"
+keys_file_mixG_allblocks_attn_s1     python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --objective inbatch --group_by file --seed 1 --plastic_blocks 6 --plastic_attention
+keys_file_mixG_allblocks_attn_48k_s1 python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 48000 --seed 1 --objective inbatch --group_by file --plastic_blocks 6 --plastic_attention
+plain_learnedeta_allblocks_attn_s1     python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/T_M0_plain_s1-12152351/model.pt --train_eta_only --plastic_blocks 6 --plastic_attention --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1
+plain_learnedeta_allblocks_attn_48k_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --init /network/scratch/z/zuhriz/continual-context-learning/inbatch_runs/plain_48k_s1-12156373/model.pt --train_eta_only --plastic_blocks 6 --plastic_attention --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1

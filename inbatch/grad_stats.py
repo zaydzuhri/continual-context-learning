@@ -48,7 +48,8 @@ if __name__ == '__main__':
     fd = FileData(os.path.join(os.environ.get('SCRATCH', '.'), 'continual-context-learning', 'data'))
     for d in sys.argv[1:]:
         saved = json.load(open(os.path.join(d, 'config.json')))
-        model = InBatchLM(ModelConfig(**saved['model']), plastic_blocks=saved['args']['plastic_blocks']).to(device)
+        model = InBatchLM(ModelConfig(**saved['model']), plastic_blocks=saved['args']['plastic_blocks'],
+                          plastic_attention=saved['args'].get('plastic_attention', False)).to(device)
         model.load_state_dict(torch.load(os.path.join(d, 'model.pt'), map_location=device))
         model.eval()
         res = stats(model, fd, saved['model']['seq_len'], device)

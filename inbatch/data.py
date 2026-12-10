@@ -4,15 +4,47 @@
 import os
 import re
 import json
+import numpy as np
 import torch
-from data import load_tokens
+
+
+def load_tokens(data_dir, name):
+    # like data.load_tokens (character tokens: the sorted characters of the text, plus a padding token '' at the end, so the
+    # same ids), but stored as uint8: a text of billions of characters doesn't fit in memory as int64. cached next to the
+    # text. use .long() on what you take out of it
+    path = os.path.join(data_dir, name + '.txt')
+    cache = os.path.join(data_dir, name + '.tokens_u8.pt')
+    if os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(path):
+        d = torch.load(cache)
+        return d['data'], d['itos']
+    with open(path, 'rb') as f:
+        raw = torch.frombuffer(bytearray(f.read()), dtype=torch.uint8) # (every character is one byte: the text is ascii)
+    present = torch.bincount(raw, minlength=256) > 0
+    itos = [chr(i) for i in range(256) if present[i]] + ['']
+    lut = torch.zeros(256, dtype=torch.uint8)
+    lut[present] = torch.arange(int(present.sum()), dtype=torch.uint8)
+    data = torch.empty_like(raw)
+    for i in range(0, len(raw), 1 << 27): # (in chunks: indexing needs int64 indices)
+        data[i:i + (1 << 27)] = lut[raw[i:i + (1 << 27)].long()]
+    tmp = cache + f'.tmp{os.getpid()}'
+    torch.save({'data': data, 'itos': itos}, tmp)
+    os.replace(tmp, cache)
+    return data, itos
 
 
 class FileData:
+    # character data (pycode_files, pycode_stack: <name>.txt) or token data (scripts/make_pycode_tokens.py: <name>.tokens.u16)
     def __init__(self, data_dir, name='pycode_files'):
-        self.tokens, self.itos = load_tokens(data_dir, name) # (N,) int64, character tokens like pycode.txt
         with open(os.path.join(data_dir, name + '.meta.json')) as f:
             meta = json.load(f)
+        if meta.get('format') == 'tokens':
+            raw = np.fromfile(os.path.join(data_dir, name + '.tokens.u16'), dtype=np.uint16)
+            self.tokens = torch.from_numpy(raw.astype(np.int32)) # (N,) token ids
+            self.itos, self.vocab_size = None, meta['vocab_size']
+            self.held_spans = meta['held_spans'] # held-out file -> its identifiers as token spans
+        else:
+            self.tokens, self.itos = load_tokens(data_dir, name) # (N,) uint8, character tokens like pycode.txt
+            self.vocab_size, self.held_spans = len(self.itos), None
         self.files = meta['files']
         self.n_train_files = meta['n_train_files']
         self.train_file_count = meta['train_file_count'] # identifier -> in how many train files it occurs
@@ -33,6 +65,14 @@ class FileData:
 
     def file_text(self, i):
         return self.text[self.files[i]['start']:self.files[i]['end']]
+
+    def ident_spans(self, i):
+        # every identifier of file i: (start, end, name) in absolute token positions (for token data: the tokens that
+        # overlap the identifier's characters)
+        s0 = self.files[i]['start']
+        if self.held_spans is not None:
+            return [(a + s0, b + s0, nm) for a, b, nm in self.held_spans[str(i)]]
+        return [(m.start() + s0, m.end() + s0, m.group()) for m in IDENT.finditer(self.file_text(i))]
 
 
 def place_windows(n, length, W, gen):
@@ -113,7 +153,7 @@ class GroupSampler:
         while True:
             starts = self.sample_starts(G)
             idx = starts[:, None] + torch.arange(self.T + 1)
-            w = self.fd.tokens[idx] # (B, T+1)
+            w = self.fd.tokens[idx].long() # (B, T+1)
             if G == 1 or not has_duplicates(w, G):
                 break # (resample the whole batch if two windows of a group are identical, e.g. the same license header)
         x, y = w[:, :-1].to(self.device), w[:, 1:].to(self.device)
