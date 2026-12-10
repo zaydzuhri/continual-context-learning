@@ -112,18 +112,27 @@ for G, rounds in ((2, None), (3, None), (4, 2)):
 # the stream objective: 3 training steps at fixed parameters (no optimizer step in between). row b reads the summed
 # gradients of its group's earlier windows (from the earlier steps), and starts a new group where first[b]
 # with writes: the write/read split (a row whose window writes runs without the step and adds its gradient to it; a row
-# whose window doesn't only reads it)
-for (plastic_blocks, plastic_attention), writes in (((1, False), None), ((2, True), None),
-                                                    ((2, True), ([True, True], [True, True], [False, False]))):
+# whose window doesn't only reads it), in the copies form and in the attention form (stream_attention, which keeps the
+# writing windows' tokens; the second schedule grows a row's keys, reads two windows, and restarts a row's group)
+FIRSTS = ([True, True], [False, True], [False, False])
+WRITES = ([True, True], [True, True], [False, False])
+FIRSTS2 = ([True, True], [False, False], [False, True], [False, False])
+WRITES2 = ([True, True], [True, False], [False, True], [False, False])
+for plastic_blocks, plastic_attention, firsts, writes, form in ((1, False, FIRSTS, None, 'copies'),
+                                                                (2, True, FIRSTS, None, 'copies'),
+                                                                (2, True, FIRSTS, WRITES, 'copies'),
+                                                                (2, True, FIRSTS, WRITES, 'attention'),
+                                                                (2, True, FIRSTS2, WRITES2, 'attention'),
+                                                                (1, False, FIRSTS2, WRITES2, 'copies')):
     model = make_model(plastic_blocks, plastic_attention)
     params = dict(model.named_parameters())
     names = model.matrix_names()
     state, S_ref, hist = {}, [None, None], []
-    for t, first in enumerate(([True, True], [False, True], [False, False])):
+    for t, first in enumerate(firsts):
         x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
         model.zero_grad(set_to_none=True)
         write = None if writes is None else torch.tensor(writes[t])
-        loss, _ = stream_loss(model, x, y, torch.tensor(first), state, write=write)
+        loss, _ = stream_loss(model, x, y, torch.tensor(first), state, write=write, form=form)
         eta = params['log_eta'].exp().flatten()
         total = 0
         for b in range(2):
@@ -139,7 +148,7 @@ for (plastic_blocks, plastic_attention), writes in (((1, False), None), ((2, Tru
                 S_ref[b] = {nm: S_ref[b][nm] + gj.detach() for nm, gj in zip(names, g)}
             total = total + l
         ref = torch.autograd.grad(total / 2, list(params.values()), allow_unused=True)
-        tag = f'stream, blocks {plastic_blocks}, attention {plastic_attention}, writes {writes is not None}, step {t}'
+        tag = f'stream {form}, blocks {plastic_blocks}, attention {plastic_attention}, writes {writes is not None}, step {t}'
         check(f'{tag}: loss', abs(loss - total.item() / 2), 1e-12)
         err = max(((q.grad if q.grad is not None else torch.zeros_like(q)) -
                    (r if r is not None else torch.zeros_like(q))).abs().max().item() for q, r in zip(params.values(), ref))
@@ -147,6 +156,8 @@ for (plastic_blocks, plastic_attention), writes in (((1, False), None), ((2, Tru
         hist.append((x, y, torch.tensor(first), write))
     # the staleness diagnostic at the same fixed parameters: the recomputed step is the carried one (row 0 continues
     # a group that started 2 steps ago; the parameters did not change). with writes: both rows read
+    if form != 'copies' or firsts is not FIRSTS:
+        continue
     x, y = torch.randint(V, (2, T)), torch.randint(V, (2, T))
     if writes is None:
         st = stream_staleness(model, x, y, torch.tensor([False, True]), state, hist)

@@ -302,11 +302,40 @@ With several windows (n_A = 4), the steps can also be taken one window at a time
 | keys_file_mixG, top 3 MLPs (24k) | −0.110 | −0.111 | −0.182 | −0.192 | −0.114 / −0.219 |
 | plain, learned step sizes, all 6 MLPs (48k) | −0.062 | −0.068 | −0.096 | −0.110 | −0.070 / −0.129 |
 | keys_file_mixG_allblocks (48k) | −0.134 | −0.134 | −0.206 | −0.217 | −0.140 / −0.248 |
+| one pass, halves (24k) | −0.080 | −0.080 | −0.140 | −0.151 | −0.081 / −0.157 |
+| one pass, in order (24k) | −0.075 | −0.079 | −0.141 | −0.164 | −0.080 / −0.170 |
+| one pass, in order, keys option (24k) | −0.084 | −0.088 | −0.160 | −0.182 | −0.090 / −0.186 |
+| one pass, across training steps (24k) | −0.098 | −0.102 | −0.182 | −0.203 | −0.103 / −0.204 |
 
 ("One step on the sum" is from the one-step evaluation's finer grid. The last column is the best over up to 8 passes
 over the 4 windows, which is about the same for both rules, at Δ_unrel ≤ 0.001 / ≤ 0.005.) One pass of one step per
 window is as good as one step on the sum at tight damage and better at looser damage, for the same reason as above: it
-is several smaller steps.
+is several smaller steps. (For the one-pass rows, "one step on the sum" is from multistep.py's coarser grid.) The
+one-pass models trained with one step per window in order gain about as much from it as the others, so training with
+that rule does not make the model depend on it.
+
+**Compared with in-context learning** (`inbatch/incontext.py`). Each read window is split into a 128-token prefix and
+the 128 tokens after it. With the prefix in context, the loss of the second half falls by 0.48 for every model (0.479 to
+0.488). One SGD step on the prefix alone, with the second half then scored alone, gets this share of that gain (best
+Δ_same at matched damage, report files):
+
+| Model | Δ_unrel ≤ 0.001 | Δ_unrel ≤ 0.005 |
+|---|---|---|
+| plain, learned step sizes, top 3 MLPs (24k) | 11% | 21% |
+| plain, learned step sizes, all 6 MLPs (48k) | 12% | 22% |
+| keys_file_mixG, top 3 MLPs (24k) | 20% | 41% |
+| keys_file_mixG (48k) | 21% | 43% |
+| keys_file_mixG_allblocks_attn, 42 matrices (24k) | 22% | 44% |
+| keys_file_G8 (48k) | 22% | 53% |
+| exact_file_G8 (48k) | 24% | 50% |
+| T_C_G8_exact (24k) | 24% | 57% |
+| one pass, halves (24k) | 15% | 26% |
+| one pass, in order (24k) | | 37% |
+| one pass, in order, keys option (24k) | 22% | 38% |
+| one pass, across training steps (24k) | 25% | 43% |
+
+So one step on 128 tokens recovers about half of what the same tokens do in context, at a damage of 0.005 to unrelated
+text, for the models trained with 8 windows per group.
 
 Not done yet: the same with a step size that shrinks over the steps (MAML's RL experiments halved it after the first
 step), and with Adam-like normalized steps (dynamic evaluation, Krause et al. 2018).
@@ -365,14 +394,26 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
   (two-pass: 2.1–3.4 times, 8.4 with all linear weights plastic).
 - The unrelated-step option diverged in both runs (NaN after about 1000 steps): early in training, another file's step
   lowers the loss of any text, so the term rewards larger and larger step sizes. Dropped.
-- In order with 42 plastic matrices, and across steps with the keys option (2 runs), also diverged. Halves never did.
-  Being diagnosed.
+- In order with 42 plastic matrices (2 runs, both at step 6687), across steps with the keys option (2 runs) and one
+  rerun of across steps without keys also diverged. Halves never did. The cause: with steps applied one window after
+  another, each window's gradient is taken at weights already moved by the step, so a step that is too large gives a
+  large loss, a large gradient and a still larger step. The logged largest step relative to its matrix stays about 5%
+  and then jumps to 10⁷–10⁹ within a few training steps.
+- The fix that keeps the deployment rule exactly is the write/read split: the first windows of a group run at the
+  model's own weights and make the step, the later ones only read it (`--onepass_write half` or `1`, within a step or
+  across steps). Runs: onepass_stream_half_mixG_s1, onepass_stream_write1_mixG_s1 (both also measure staleness),
+  onepass_write1_attnform_file_mixG_s1 (within a step, one window writes), onepass_halves_attnform_file_mixG_s1
+  (halves in the attention form, to check that it matches the copies form).
+- The carried step across training steps is out of date: recomputed at the current parameters it differs by 30–50%
+  (cosine 0.85–0.96), and it gives 5–11% less benefit than the recomputed step. This is about the same with and without
+  the sequential rule, so it is the drift of the parameters, not the amplification by sequential steps.
+- More group-mates: onepass_halves_file_G8_s1, onepass_write1_file_G8_s1 (G = 8, which was the best change for two-pass),
+  onepass_halves_file_G8_48k_s1.
+- Larger model (768 wide, 12 layers, 24k steps on the 1B-token data): w768_plain_s1, w768_keys_file_mixG_s1 (two-pass),
+  w768_onepass_halves_attnform_file_mixG_s1.
 
 ## Ideas not run yet
 
-- One forward and one backward pass per step: order the data so that consecutive batches contain windows of the same
-  files, run the forward pass with the plastic weights moved by −η times the previous step's gradient, and update the
-  unmoved weights. This gives the first_order gradient at about the cost of plain training, for all weights.
 - Mixing random-group batches into same-file training, or larger batches, to get back the batch diversity, if question 3
   confirms that the batches cause the base-loss cost.
 

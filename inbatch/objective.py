@@ -232,7 +232,7 @@ def onepass_attention(model, x, y, G, rounds=None, keys=False, write=None):
     return sum(sums.values()) / B, terms
 
 
-def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0, write=None):
+def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0, write=None, form='copies'):
     """ one-pass in-batch learning across training steps (docs/ONE_PASS_IN_BATCH_LEARNING.md, data.StreamSampler). every
     row b of the batch is a stream of windows: the windows of one group (one file), one per training step, then the next
     group. row b runs with the weights W - eta S_b, S_b the summed gradients of the row's earlier windows of its group,
@@ -243,7 +243,11 @@ def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0, 
     S_b between training steps. calls backward itself, returns (the mean loss, terms) like onepass_loss.
     write (B,) bool (data.StreamSampler's write/read split): a row whose window writes runs with no step and adds its
     gradient to S_b; a row whose window doesn't only reads S_b. then every step is made of gradients taken at the
-    model's own weights (none at weights already moved by the step), as at deployment. None: every window does both """
+    model's own weights (none at weights already moved by the step), as at deployment. None: every window does both.
+    form 'attention': see stream_attention (the write/read split only, no unrelated steps or step dropout) """
+    if form == 'attention':
+        assert write is not None and p_unrel == 0 and p_drop == 0, 'the attention form needs --onepass_write'
+        return stream_attention(model, x, y, first, write, state, keys)
     B = x.shape[0]
     eta = model.eta().flatten()
     Ws = flat(model.plastic_weights())
@@ -286,6 +290,56 @@ def stream_loss(model, x, y, first, state, keys=False, p_unrel=0.0, p_drop=0.0, 
     if S_run is not None:
         terms['step_rel_max'] = max((eta[m].detach() * S_run[m].flatten(1).norm(dim=1) / w.detach().float().norm()).max().item()
                                     for m, w in enumerate(Ws))
+    terms['row_loss_max'] = l.max().item()
+    return l.mean().item(), terms
+
+
+def stream_attention(model, x, y, first, write, state, keys=False):
+    """ stream_loss in the attention form, for the write/read split only (see there). per plastic matrix, every row keeps
+    its group's writing windows so far as keys and values: their inputs U (B, Tw, in) and the gradients of their own
+    losses with respect to the outputs D (B, Tw, out), and a reading row runs with them as linear attention
+    (model.GroupKVLinear, one group per row). no per-row weights are built. a writing row runs with no step and adds its
+    tokens at the end of its row's keys; a row that starts a group forgets them. state: a dict that keeps U, D and the
+    number of windows c (B,) each row has written """
+    B, T = x.shape
+    eta = model.eta().flatten()
+    Ws = flat(model.plastic_weights())
+    n = len(model.matrices)
+    U, D, c = state.get('U'), state.get('D'), state.get('c')
+    D_run = None
+    if U is not None:
+        keep = (~first)[:, None, None]
+        U, D, c = [u * keep for u in U], [d * keep for d in D], c * (~first) # (a new group starts from nothing)
+        D_run = [d * (~write)[:, None, None] for d in D] # (only the reading rows read)
+    sink = {}
+    W = per_block([GroupKV(w, eta[m], None if U is None else U[m], None if U is None else D_run[m], B, sink, m,
+                           2.0 if keys else 1.0) for m, w in enumerate(Ws)], n)
+    l = model.losses(model(x, W=W, hidden=True), y) # (B,)
+    l.mean().backward()
+    # the writing rows' tokens go to positions c T ... (c + 1) T of their row's keys and values
+    c = torch.zeros(B, dtype=torch.long, device=x.device) if c is None else c
+    Tw = T * int((c + write).max())
+    rows = write.nonzero().squeeze(1)
+    pos = c[rows, None] * T + torch.arange(T, device=x.device) # (rows, T)
+    newU, newD = [], []
+    for m in range(len(Ws)):
+        u, gy = sink[m] # (B, T, in), (B, T, out)
+        old = [None, None] if U is None else [U[m], D[m]]
+        for i, (prev, cur) in enumerate(((old[0], u), (old[1], gy * B))): # (gy B: the gradients of the rows' own losses)
+            buf = cur.new_zeros(B, Tw, cur.shape[-1])
+            if prev is not None:
+                k = min(Tw, prev.shape[1])
+                buf[:, :k] = prev[:, :k]
+            buf[rows[:, None], pos] = cur[rows]
+            (newU if i == 0 else newD).append(buf)
+    c = c + write
+    if Tw == 0:
+        state.pop('U', None), state.pop('D', None), state.pop('c', None)
+    else:
+        state['U'], state['D'], state['c'] = newU, newD, c
+    terms = {'first': l[write].mean().item() if write.any() else float('nan')} # (the writers, which ran with no step)
+    if (~write).any():
+        terms['later'] = l[~write].mean().item()
     terms['row_loss_max'] = l.max().item()
     return l.mean().item(), terms
 

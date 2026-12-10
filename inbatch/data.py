@@ -184,6 +184,7 @@ class StreamSampler:
         self.queues = [[] for _ in range(batch_size)]
         self.pool = {}
         self.write = write
+        self.started = False
 
     def n_write(self, G):
         if self.write is None:
@@ -217,9 +218,12 @@ class StreamSampler:
             first.append(not q)
             if not q:
                 q.extend(self.new_group())
+                if not self.started: # (every row starts at a random position in its first group, so that with one
+                    del q[:torch.randint(len(q), (1,), generator=self.gen).item()] # group size the rows are out of step)
             st, wr = q.pop(0)
             starts.append(st)
             write.append(wr)
+        self.started = True
         idx = torch.tensor(starts)[:, None] + torch.arange(self.T + 1)
         w = self.fd.tokens[idx].long()
         return (w[:, :-1].to(self.device), w[:, 1:].to(self.device), torch.tensor(first, device=self.device),
@@ -230,6 +234,7 @@ class StreamSampler:
                 'pool': {G: list(v) for G, v in self.pool.items()}}
 
     def set_state(self, s):
+        self.started = True
         self.gen.set_state(s['gen'])
         self.queues = [list(q) for q in s['queues']]
         self.pool = {G: list(v) for G, v in s['pool'].items()}

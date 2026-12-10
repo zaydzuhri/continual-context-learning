@@ -40,8 +40,9 @@ p.add_argument('--onepass_keys', action='store_true', help="onepass: the keys op
 p.add_argument('--onepass_write', default=None, help='onepass: the windows of each group that write the step, the '
                'others only read it. within a step (with --onepass_rounds 2): k (1: one window writes, the others read), '
                'default half. --stream: half or k, default none (every window writes and reads, in order)')
-p.add_argument('--onepass_form', default='copies', choices=['copies', 'attention'], help='onepass (within a training '
-               'step): build every group\'s weights (copies) or apply the step as linear attention (attention)')
+p.add_argument('--onepass_form', default='copies', choices=['copies', 'attention'], help='onepass: build every group\'s '
+               '(or with --stream, every row\'s) weights (copies) or apply the step as linear attention (attention; with '
+               '--stream, only with --onepass_write)')
 p.add_argument('--onepass_drop', type=float, default=0.0, help='onepass --stream: the probability that a window that is '
                'not its group\'s first runs with no step')
 p.add_argument('--staleness_every', type=int, default=0, help='onepass --stream: every n steps, measure how out of date '
@@ -194,7 +195,7 @@ def objective(x, y, G, stats=False, write=None):
     # (the loss to backpropagate, terms). onepass backpropagates itself and returns the loss as a float
     if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group; write: see StreamSampler)
         return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel, p_drop=args.onepass_drop,
-                           write=write if args.onepass_write is not None else None)
+                           write=write if args.onepass_write is not None else None, form=args.onepass_form)
     if args.objective == 'onepass':
         return onepass_loss(model, x, y, G, rounds=args.onepass_rounds, keys=args.onepass_keys,
                             p_unrel=args.onepass_unrel, carry=carry, form=args.onepass_form,

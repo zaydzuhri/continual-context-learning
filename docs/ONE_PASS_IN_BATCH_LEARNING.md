@@ -46,6 +46,12 @@ choices are natural:
   reads it. The step the second half reads is exactly the deployment step on $G/2$ windows: one SGD step on their summed
   gradients, all taken at the model's own weights. And there are only two micro-batches, whatever $G$ is.
 
+Halves is one case of a **write/read split** (`--onepass_write k`): in each group, the first $k$ windows run at the
+model's own weights and write the step, and the others only read it. No reading window's gradient joins a step, so no
+gradient is ever taken at weights moved by a step, and every step that is trained is exactly a deployment step on $k$
+windows. `--onepass_write 1` trains the one-window deployment step on every other window of the group. The split
+matters for stability: the sequential rules (in order, and across steps without the split) can run away, see section 6.
+
 There are two ways to schedule the rounds:
 
 - **Within a training step** (`--objective onepass`, with `--onepass_rounds`). The batch is the same as for the two-pass
@@ -59,7 +65,8 @@ There are two ways to schedule the rounds:
   of windows: the $G$ windows of one group, one per training step, then the next group. The batch holds windows of $B$
   different files. The step of each row is carried from one training step to the next (the way Transformer-XL carries
   cached hidden states of the previous segment, with a stop-gradient). The batches stay full, but a window's step was
-  computed with parameters up to $G-1$ optimizer updates old.
+  computed with parameters up to $G-1$ optimizer updates old. With `--onepass_write`, the first windows of each group
+  write and the later ones read, as above.
 
 **What a step costs.** There are two ways to apply a group's step to its later windows (`--onepass_form`).
 
@@ -74,7 +81,8 @@ There are two ways to schedule the rounds:
   It is small when every group has many tokens per round (long windows, large $G$) and large when there are many small
   groups. A second, smaller problem: the copies are rounded to bf16, so a step much smaller than the weights loses some
   of its precision.
-- **Attention** (`attention`, `model.GroupKVLinear`, within a training step only). A gradient step on a linear layer,
+- **Attention** (`attention`, `model.GroupKVLinear`; across training steps only with the write/read split,
+  `objective.stream_attention`, where every row keeps its writing windows' inputs and output gradients). A gradient step on a linear layer,
   applied to new inputs, is linear attention over the step's tokens: $(W - \eta D^\top U) u = W u - \eta D^\top (U u)$,
   with the inputs $U$ of the earlier tokens as keys and their output gradients $D$ as values (section 7 of
   IN_BATCH_LEARNING.md, and Irie et al. 2022, "The dual form of neural networks revisited"). So the first round is a
@@ -159,8 +167,9 @@ pass of the writing window.
 ## 5. Deployment
 
 With one window, the deployment step is the same as for the two-pass models: one SGD step on that window, from the
-model's own weights. With several windows, the rule that matches training is to take the steps one window at a time, in
-order. The two-pass rule (one step on the summed gradients, all at the model's own weights) is the same to first order.
+model's own weights. With several windows, the rule that matches training in order is to take the steps one window at a
+time, in order. The two-pass rule (one step on the summed gradients, all at the model's own weights) is the same to first
+order, and it is exactly the rule that the write/read split trains.
 
 ## 6. Results
 
@@ -176,11 +185,23 @@ with Δ_unrel at most the given level (report files), as in the analyses file. "
 | plain, step sizes learned afterwards (plain_learnedeta_s1) | 1.950 | −0.035 | −0.047 | −0.052 | 1.915 | 1 |
 | two-pass `keys` (T_M1_file_s1) | 1.944 | −0.071 | −0.112 | −0.110 | 1.873 | 3.4 |
 | one pass, halves (3 seeds) | 1.953 ± 0.006 | −0.059 ± 0.001 | −0.098 ± 0.006 | −0.080 ± 0.001 | 1.894 | 1.35 |
+| one pass, halves, attention form | 1.951 | −0.060 | −0.097 | −0.082 | 1.891 | 1.24 |
+| one pass, first window of each group writes, attention form | 1.954 | −0.054 | −0.092 | −0.069 | 1.900 | 1.26 |
 | one pass, halves, `--onepass_keys` | 1.954 | −0.060 | −0.102 | −0.085 | 1.894 | 1.5 |
 | one pass, in order | 1.945 | −0.060 | −0.106 | −0.079 | 1.885 | 2.2 |
 | one pass, in order, `--onepass_keys` | 1.955 | −0.067 | −0.116 | −0.089 | 1.888 | 2.2 |
 | one pass, across training steps | 1.968 | −0.078 | −0.135 | −0.103 | 1.890 | 1.9 |
+| one pass, across training steps, first half of each group writes | 1.961 | −0.075 | −0.126 | −0.111 | 1.886 | 1.9 |
+| one pass, across training steps, first window of each group writes | 1.963 | −0.068 | −0.117 | −0.091 | 1.895 | 1.9 |
 | plain, across training steps (same batches), step sizes learned afterwards | 1.956 | −0.029 | −0.044 | −0.043 | 1.927 | 1 |
+
+With every group of 8 windows (`--G_choices 8`, so a batch holds 8 files):
+
+| Objective | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Loss after | Step time |
+|---|---|---|---|---|---|---|
+| two-pass `exact` (T_C_G8_exact, 3 seeds) | 2.035 ± 0.014 | −0.107 ± 0.003 | −0.153 ± 0.002 | −0.165 ± 0.006 | 1.928 | about 8 |
+| one pass, halves | 2.024 | −0.095 | −0.136 | −0.153 | 1.929 | 1.35 |
+| one pass, first window of each group writes | 2.029 | −0.062 | −0.103 | −0.086 | 1.967 | 1.35 |
 
 With all 6 blocks plastic, attention projections included (42 matrices):
 
@@ -198,15 +219,42 @@ What this shows:
   ±0.001) for 1.35 times the plain step time at this size (two-pass: 3.4 times). In order gets 82%, with the keys option
   91%.
 - The comparison is at the same number of steps, which favours the two-pass objective: in its time, halves could run
-  2.5 times as many steps. Runs at 48k steps are below (pending).
+  2.5 times as many steps. Runs at 48k steps are below.
 - Across training steps, the step is the most useful of all (−0.078, more than the two-pass −0.071), but the base loss
   is 0.012 worse than the plain model on the same batches (1.968 against 1.956), so the loss after the step is about the
   same as in order and halves. Only 27% of its windows ran without a step (47% within a training step), which is the
-  likely reason: the objective puts more weight on the step and less on the model without it. The `--onepass_drop` runs
-  test this (pending). The stream batches themselves cost 0.006 (plain on stream batches: 1.956 against 1.950), because
+  likely reason: the objective puts more weight on the step and less on the model without it. The step dropout runs
+  (below) trade base loss against benefit about one for one. The stream batches themselves cost 0.006 (plain on stream batches: 1.956 against 1.950), because
   a row keeps the same file for several training steps.
 - The keys option makes the step of in order 11% more useful and costs 0.010 of base loss. For halves it adds little
   (2% for one window, 6% for four).
+- **Groups of 8 close most of the gap.** With G = 8, halves gets 89% of the two-pass `exact` benefit (−0.095 against
+  −0.107), against 79% of `keys` with mixed group sizes, and its loss after the step is the same (1.929 against 1.928)
+  at about a sixth of the cost. (The step time of `exact` is estimated from the full runs: 2.3 times that of `keys`.) The base loss of both is poor because a batch then holds only 8 files (plain training on
+  such batches: 1.928 against 1.872 at 48k).
+- **Halves is better than one writing window, even for the one-window step.** With G = 8, a group trains 4 × 4 = 16
+  pairs of a writing and a reading window with halves, and 1 × 7 = 7 with one writing window, and halves learns a much
+  more useful one-window step (−0.095 against −0.062). With mixed group sizes (−0.060 against −0.054) and across
+  training steps (−0.075 against −0.068) the same holds.
+  The number of trained pairs, $k(G-k)$ for $k$ writing windows, is largest for halves.
+- **Across training steps, the write/read split is as good as the two-pass objective**: −0.075 and −0.111 (1 and 4
+  windows) against −0.074 and −0.113, with a base loss only 0.005 worse than plain training on the same batches (1.961
+  against 1.956). The sequential version had a slightly more useful step (−0.078) but a 0.012 worse base loss, and it can
+  run away.
+
+**At 48k steps** (on the 1B-token data, `--data_name pycode_tok_1b`, evaluated on the same report files):
+
+| Objective (48k) | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Loss after |
+|---|---|---|---|---|---|
+| plain, step sizes learned afterwards (plain_learnedeta_48k_s1) | 1.872 | −0.028 | −0.040 | −0.042 | 1.844 |
+| two-pass `keys` (keys_file_mixG_48k_s1) | 1.873 | −0.082 | −0.117 | −0.127 | 1.791 |
+| one pass, halves (onepass_halves_file_mixG_48k_s1) | 1.881 | −0.062 | −0.107 | −0.096 | 1.819 |
+
+With twice the steps, halves improves its step only a little (−0.059 to −0.062), while two-pass improves more (−0.074 to
+−0.082), so halves gets 75% of the two-pass benefit at 48k. Its base loss is 0.008 worse than plain at 48k (0.003 at
+24k). At about equal compute (halves at 48k steps costs about 65k plain steps, two-pass at 24k about 82k), halves at 48k
+is far ahead in loss after the step (1.819 against 1.874), because of the base loss. (The 24k runs trained on the
+smaller `pycode_tok` data, so part of that base-loss difference is the data.)
 
 **Several steps on the same window at deployment** (`multistep.py`, question 8 of the analyses file). The best Δ_same
 with up to 32 steps, against one step (one window, Δ_unrel ≤ 0.005): two-pass −0.112 → −0.136 (+21%), halves −0.097 →
@@ -234,6 +282,26 @@ from 60-step runs; `inbatch/tests/onepass_timing.sh`):
 With all linear weights plastic (768 × 12, 16 × 1024): halves 1.87, two-pass 8.4. At 64 × 256 the all-linear runs of the
 768 and 1024 models ran out of memory in the copies form (the per-group copies of 84 or 112 matrices).
 
+Halves in the attention form (`inbatch/tests/onepass_timing_attention.sh`, same setup, mixed group sizes):
+
+| Model, batch × window | plain (s/step) | top 3 MLPs | all linear weights | top 3 MLPs, one window writes | all linear, one window writes |
+|---|---|---|---|---|---|
+| 384 × 6, 64 × 256 | 0.026 | 1.24 | 2.10 | 1.26 | 2.13 |
+| 768 × 12, 64 × 256 | 0.097 | 1.09 | 1.88 | 1.09 | 1.80 |
+| 1024 × 16, 64 × 256 | 0.189 | 1.11 | 1.75 | 1.10 | 1.71 |
+| 768 × 12, 16 × 1024 | 0.105 | 1.18 | 2.41 | 1.15 | 2.13 |
+
+(Two-pass `keys` with all linear weights, 768 × 12, 64 × 256: 8.8.) Across training steps with the write/read split
+(`inbatch/tests/stream_timing.sh`, first half of each group writes, top 3 MLPs): 2.0 times plain in the copies form and
+2.1 in the attention form for the 384 × 6 model, 2.1 and 1.5 for the 768 × 12 model, against 1.35 and 1.15 for halves
+within a step in the attention form with G = 8. Across steps costs more because every row runs the read (the writing
+rows with zero values), every row's keys are padded to the longest, and the keys are copied into new buffers every step.
+With all linear weights plastic, the 768 × 12 model ran out of memory across steps (the kept keys of 84 matrices). With all linear weights plastic, the read of the
+earlier tokens costs about $1.5\, T_\text{earlier} / d$ times the layer's own matrix products (18 $d$ per token per
+earlier token, against 12 $d^2$ per token), which is about 1 for these models, and shrinks with the width. The copies
+form has the opposite trade-off (its cost grows with the number of groups, not with their tokens), so the cheaper form
+can be chosen per model.
+
 Where the overhead of halves goes (`inbatch/tests/bench_onepass.py`, random tokens, 768 × 12, 64 × 256): plain training
 split into two micro-batches costs 1.05 times plain. Halves in the copies form costs 1.78 (G = 2), 1.36 (G = 4) and
 1.25 (G = 8) times plain: the copies cost the most when there are many small groups. In the attention form, halves costs
@@ -256,6 +324,14 @@ already moved by the earlier windows' step, and joins the step. A step that is t
 window, a large gradient, and a still larger step. With the keys option, the doubled step in the backward pass also
 inflates the output gradients that the lower matrices' steps are made of. Halves has no such loop: every gradient in a
 step is taken at the model's own weights, and there is one step, as at deployment.
+
+In formulas: with the windows' losses near $\theta$ approximated by quadratics with Hessians $H_r$, the sequential rule
+moves the plastic weights by $\delta_{r+1} = (I - \eta H_r)\,\delta_r - \eta g_r$, so a direction in which $\eta$ times
+the curvature exceeds 2 grows geometrically with the number of windows. One step on gradients taken at $\theta$ moves
+them by $-\eta \sum_r g_r$, linear in $\eta$: too large a step size overshoots, and the loss rises quadratically,
+which the training gradient of $\eta$ then corrects. Training pushes the step sizes up as long as larger steps help
+(in the TTT-E2E runs, too, the best inner step size was near the edge of stability), so with the sequential rule, a batch
+with an unusually sharp file can cross the edge and break the run before the optimizer can react.
 
 **The write/read split.** The same structure works across training steps (`--stream --onepass_write half` or `1`): in
 each row's group, the first windows write (they run with no step, and their gradients make the step) and the later ones
