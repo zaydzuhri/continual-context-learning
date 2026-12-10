@@ -333,9 +333,17 @@ the 128 tokens after it. With the prefix in context, the loss of the second half
 | one pass, in order (24k) | | 37% |
 | one pass, in order, keys option (24k) | 22% | 38% |
 | one pass, across training steps (24k) | 25% | 43% |
+| one pass, halves, attention form (24k) | 15% | 27% |
+| one pass, halves, G = 8 (24k) | 29% | 47% |
+| one pass, first window writes, G = 8 (24k) | | 22% |
+| one pass, across training steps, first half writes (24k) | 18% | 32% |
+| one pass, halves (48k) | 17% | 30% |
+| one pass, halves, G = 8 (48k) | 17% | 31% |
 
 So one step on 128 tokens recovers about half of what the same tokens do in context, at a damage of 0.005 to unrelated
-text, for the models trained with 8 windows per group.
+text, for the models trained with 8 windows per group (two-pass, and one pass with halves at 24k). An empty cell: no
+step size within that damage. At 48k, halves with G = 8 recovers much less (31%) than the two-pass models with G = 8
+(50–53%), a larger gap than in Δ_same at matched damage (94% of `keys` at ≤ 0.005). Not understood yet (one run).
 
 Not done yet: the same with a step size that shrinks over the steps (MAML's RL experiments halved it after the first
 step), and with Adam-like normalized steps (dynamic evaluation, Krause et al. 2018).
@@ -389,6 +397,10 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
 | one pass, in order | 1.945 | −0.060 | 2.2 |
 | one pass, in order, keys option | 1.955 | −0.067 | 2.2 |
 | one pass, across training steps | 1.968 | −0.078 | 1.9 (1.26 with 1024-token windows) |
+| one pass, halves, attention form | 1.951 | −0.060 | 1.24 (1.09–1.18 at 768 and 1024 wide) |
+| one pass, across training steps, write/read split (3 seeds) | 1.968 | −0.076 | 2.0 (1.5 at 768 wide, attention form) |
+| two-pass `exact`, G = 8 (3 seeds) | 2.035 | −0.107 | about 8 |
+| one pass, halves, G = 8 (3 seeds) | 2.030 | −0.099 | 1.35 |
 
 - One pass gets 79–91% of the two-pass benefit at the same number of steps, for 1.1–2 times the cost of plain training
   (two-pass: 2.1–3.4 times, 8.4 with all linear weights plastic).
@@ -407,8 +419,21 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
 - The carried step across training steps is out of date: recomputed at the current parameters it differs by 30–50%
   (cosine 0.85–0.96), and it gives 5–11% less benefit than the recomputed step. This is about the same with and without
   the sequential rule, so it is the drift of the parameters, not the amplification by sequential steps.
-- More group-mates: onepass_halves_file_G8_s1, onepass_write1_file_G8_s1 (G = 8, which was the best change for two-pass),
-  onepass_halves_file_G8_48k_s1.
+- More group-mates: onepass_halves_file_G8_s1/_s2/_s3, onepass_write1_file_G8_s1 (G = 8, which was the best change for
+  two-pass), onepass_halves_file_G8_48k_s1, onepass_stream_half_G8_s1 and onepass_stream_half_G16_s1 (across steps).
+  Halves with G = 8 gets 92% of two-pass `exact` with G = 8 (−0.099 ± 0.013 against −0.107 ± 0.003), 83% of `keys`
+  with G = 8 at 48k. One writing window is much worse than halves (−0.062 with G = 8), although it trains exactly the
+  one-window deployment step: halves trains more pairs of a writing and a reading window. Across steps, G = 8 gains
+  less (−0.078) and G = 16 has a poor base loss (2.066).
+- The 42-matrix case with G = 8: halves (attention form) −0.107, two-pass `keys` −0.128 (one window, Δ_unrel ≤ 0.001),
+  84%, at 2.4 against 7.3 times the cost of plain training. At ≤ 0.005 halves is ahead (−0.150 against −0.139).
+- 768 × 12 (one seed): halves gets −0.038, two-pass `keys` −0.057, plain with learned step sizes −0.032 (one window,
+  Δ_unrel ≤ 0.001), so halves keeps only 67% of the two-pass benefit at this size. Its learned step damages unrelated
+  text much more (validation: +0.088 against +0.011 at the trained step sizes). Test: the unrelated term from the same
+  batch in the attention form (`--onepass_unrel p`: the reading windows of a fraction p of the groups read another
+  group's step), onepass_halves_attnform_unrel{0.25,0.5}_file_mixG_s1: worse, the more groups read another group's step
+  (−0.053 and −0.048 against −0.060). The 768 run with it was cancelled. Next: a larger weight on the reading windows'
+  loss, onepass_halves_attnform_wread{2,4}_file_mixG_s1.
 - Larger model (768 wide, 12 layers, 24k steps on the 1B-token data): w768_plain_s1, w768_keys_file_mixG_s1 (two-pass),
   w768_onepass_halves_attnform_file_mixG_s1.
 

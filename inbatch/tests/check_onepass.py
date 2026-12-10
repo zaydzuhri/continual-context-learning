@@ -109,6 +109,48 @@ for G, rounds in ((2, None), (3, None), (4, 2)):
                                                              if p.grad is not None) else 1.0, 0)
     print('   terms', {k: round(v, 4) for k, v in terms.items()})
 
+# halves in the attention form with the unrelated term from the same batch: the later round of group k reads the step
+# of group src(k) (the next group, cyclically) where unrel[k]
+def reference_unrel(model, x, y, G, unrel):
+    params = dict(model.named_parameters())
+    names = model.matrix_names()
+    eta = params['log_eta'].exp().flatten()
+    B, K, h = x.shape[0], x.shape[0] // G, G // 2
+    total, S = 0, []
+    for k in range(K): # first round: every group's step, at the model's own weights
+        Sk = {nm: torch.zeros_like(params[nm]) for nm in names}
+        for b in range(k * G, k * G + h):
+            l = seq_losses(functional_call(model, dict(params), (x[b:b+1],)), y[b:b+1]).sum()
+            g = torch.autograd.grad(l, [params[nm] for nm in names], retain_graph=True)
+            Sk = {nm: Sk[nm] + gj.detach() for nm, gj in zip(names, g)}
+            total = total + l
+        S.append(Sk)
+    for k in range(K): # second round: the own step, or the next group's
+        src = (k + 1) % K if unrel[k] else k
+        p = dict(params)
+        for m, nm in enumerate(names):
+            p[nm] = params[nm] - eta[m] * S[src][nm]
+        for b in range(k * G + h, (k + 1) * G):
+            total = total + seq_losses(functional_call(model, p, (x[b:b+1],)), y[b:b+1]).sum()
+    loss = total / B
+    grads = torch.autograd.grad(loss, list(params.values()), allow_unused=True)
+    return loss.item(), {nm: g if g is not None else torch.zeros_like(params[nm]) for nm, g in zip(params, grads)}
+
+for plastic_blocks, plastic_attention in ((1, False), (2, True)):
+    model = make_model(plastic_blocks, plastic_attention)
+    G, K = 4, 3
+    x, y = torch.randint(V, (K * G, T)), torch.randint(V, (K * G, T))
+    unrel = torch.tensor([True, False, True])
+    ref_loss, ref_grads = reference_unrel(model, x, y, G, unrel)
+    model.zero_grad(set_to_none=True)
+    loss, terms = onepass_loss(model, x, y, G, rounds=2, form='attention', p_unrel=unrel)
+    tag = f'attention, unrelated step from the same batch, blocks {plastic_blocks}, attention {plastic_attention}'
+    check(f'{tag}: loss', abs(loss - ref_loss), 1e-12)
+    err = max(((q.grad if q.grad is not None else torch.zeros_like(q)) - ref_grads[nm]).abs().max().item()
+              for nm, q in model.named_parameters())
+    check(f'{tag}: parameter gradients', err, 1e-10)
+    print('   terms', {k: round(v, 4) for k, v in terms.items()})
+
 # the stream objective: 3 training steps at fixed parameters (no optimizer step in between). row b reads the summed
 # gradients of its group's earlier windows (from the earlier steps), and starts a new group where first[b]
 # with writes: the write/read split (a row whose window writes runs without the step and adds its gradient to it; a row

@@ -4,6 +4,40 @@ Work in progress (started 2026-12-09, overnight). The goal is in-batch learning 
 forward pass and one backward pass per window. The notation is the one of [IN_BATCH_LEARNING.md](IN_BATCH_LEARNING.md)
 (sections 3 to 8). Results are in [IN_BATCH_LEARNING_ANALYSES.md](IN_BATCH_LEARNING_ANALYSES.md), question 9.
 
+**Summary so far.**
+- Every window can be run forward and backward once: the windows of a group are run in two rounds (two micro-batches,
+  like gradient accumulation), and the second round runs with one SGD step on the first round's gradients, which the
+  first round's backward pass produced anyway. This is "halves". The step can be applied as linear attention over the
+  first round's tokens, so no per-group weights are built.
+- Cost: 1.1 to 1.35 times plain training with the top 3 MLPs plastic, 1.75 to 2.4 times with all linear weights plastic
+  (two-pass: 2.1 to 3.6 and 7.3 to 9.1 times).
+- Benefit: 75 to 92% of the two-pass benefit at the same number of steps for the 384 × 6 model (Δ_same for one window
+  at matched damage), with a base loss within 0.01 of two-pass. But only 67% for the 768 × 12 model (one seed), where
+  an unrelated term from the same batch does not help (it makes halves worse), and a larger weight on the reading
+  windows' loss is being tested. More group-mates help one pass as much as they help two-pass: with groups of
+  8, halves gets −0.099 ± 0.013 against −0.107 ± 0.003 for two-pass `exact` (3 seeds each).
+- Steps applied one window after another (in order, and across training steps without the split) can run away and
+  diverge. Halves never did: every gradient that makes a step is taken at the model's own weights, and the step that is
+  trained is exactly the deployment step (the write/read split).
+- Across training steps with the write/read split (each batch row is a stream of one file's windows, the step is
+  carried to the next training step), with mixed group sizes, the step is as useful as the two-pass one (−0.076 against
+  −0.074, 3 seeds each), with a base loss about 0.01 worse than plain training on the same batches. With groups of 8 it
+  gains less than halves within a step (−0.078 against −0.099). The carried step is 5 to 11% less useful than one
+  recomputed at the current parameters. It costs 1.5 to 2 times plain training in the present implementation, more
+  than halves. So halves within a training step is the recommended form.
+
+**Terms.**
+- *Round*: a micro-batch of the windows of every group that run at the same time. *Halves*: two rounds. *In order*: one
+  window per round.
+- *Write/read split*: the windows of the first round (or the first windows of a group across training steps) *write*:
+  they run at the model's own weights and their gradients make the step. The others *read*: they run with the step, and
+  their gradients only train the model.
+- *Across training steps* (`--stream`): every batch row is a stream of the windows of one file, one window per training
+  step, and the row's step is carried from one training step to the next.
+- *Copies form* and *attention form*: the two ways to apply a step, with per-group weight copies or as linear attention
+  over the writing windows' tokens (section 2).
+- *Δ_same at matched damage*, *loss after*: see section 6.
+
 ## 1. Why the two-pass objective needs two passes
 
 In the two-pass objective, every window of a group reads a step made of the gradients of all its group-mates. Those
@@ -191,7 +225,7 @@ with Δ_unrel at most the given level (report files), as in the analyses file. "
 | one pass, in order | 1.945 | −0.060 | −0.106 | −0.079 | 1.885 | 2.2 |
 | one pass, in order, `--onepass_keys` | 1.955 | −0.067 | −0.116 | −0.089 | 1.888 | 2.2 |
 | one pass, across training steps | 1.968 | −0.078 | −0.135 | −0.103 | 1.890 | 1.9 |
-| one pass, across training steps, first half of each group writes | 1.961 | −0.075 | −0.126 | −0.111 | 1.886 | 1.9 |
+| one pass, across training steps, first half of each group writes (3 seeds) | 1.968 ± 0.009 | −0.076 ± 0.003 | −0.126 ± 0.004 | −0.108 ± 0.004 | 1.892 | 1.9 |
 | one pass, across training steps, first window of each group writes | 1.963 | −0.068 | −0.117 | −0.091 | 1.895 | 1.9 |
 | plain, across training steps (same batches), step sizes learned afterwards | 1.956 | −0.029 | −0.044 | −0.043 | 1.927 | 1 |
 
@@ -200,8 +234,9 @@ With every group of 8 windows (`--G_choices 8`, so a batch holds 8 files):
 | Objective | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Loss after | Step time |
 |---|---|---|---|---|---|---|
 | two-pass `exact` (T_C_G8_exact, 3 seeds) | 2.035 ± 0.014 | −0.107 ± 0.003 | −0.153 ± 0.002 | −0.165 ± 0.006 | 1.928 | about 8 |
-| one pass, halves | 2.024 | −0.095 | −0.136 | −0.153 | 1.929 | 1.35 |
+| one pass, halves (3 seeds) | 2.030 ± 0.005 | −0.099 ± 0.013 | −0.137 ± 0.008 | −0.153 ± 0.030 | 1.931 | 1.35 |
 | one pass, first window of each group writes | 2.029 | −0.062 | −0.103 | −0.086 | 1.967 | 1.35 |
+| one pass, across training steps, first half of each group writes | 1.998 | −0.078 | −0.130 | −0.114 | 1.920 | 2.0 |
 
 With all 6 blocks plastic, attention projections included (42 matrices):
 
@@ -211,6 +246,13 @@ With all 6 blocks plastic, attention projections included (42 matrices):
 | two-pass `keys` | 1.955 | −0.080 | −0.121 | −0.115 | 7.6 |
 | one pass, halves | 1.956 | −0.061 | −0.100 | −0.087 | 2.3 |
 | one pass, in order | diverged (NaN at step 6750) | | | | 4.5 |
+| one pass, halves, G = 8, attention form | 2.022 | −0.107 | −0.150 | −0.170 | 2.4 (G = 8) |
+| two-pass `keys`, G = 8 | 2.017 | −0.128 | −0.139 | −0.229 | 7.3 (G = 8) |
+
+With G = 8 and all 42 matrices, halves gets 84% of the two-pass benefit for one window at Δ_unrel ≤ 0.001, more than
+two-pass at ≤ 0.005 (−0.150 against −0.139), and 74% for four windows, at a third of the cost. The two-pass step is
+very selective here: at its chosen step size it does no measurable damage (Δ_unrel −0.0001), so its benefit hardly grows
+with the damage allowed.
 
 What this shows:
 
@@ -228,19 +270,24 @@ What this shows:
   a row keeps the same file for several training steps.
 - The keys option makes the step of in order 11% more useful and costs 0.010 of base loss. For halves it adds little
   (2% for one window, 6% for four).
-- **Groups of 8 close most of the gap.** With G = 8, halves gets 89% of the two-pass `exact` benefit (−0.095 against
-  −0.107), against 79% of `keys` with mixed group sizes, and its loss after the step is the same (1.929 against 1.928)
-  at about a sixth of the cost. (The step time of `exact` is estimated from the full runs: 2.3 times that of `keys`.) The base loss of both is poor because a batch then holds only 8 files (plain training on
-  such batches: 1.928 against 1.872 at 48k).
+- **Groups of 8 close most of the gap.** With G = 8, halves gets 92% of the two-pass `exact` benefit (−0.099 ± 0.013
+  against −0.107 ± 0.003, 3 seeds each), against 79% of `keys` with mixed group sizes, and its loss after the step is
+  about the same (1.931 against 1.928) at about a sixth of the cost. (The step time of `exact` is estimated from the full
+  runs: 2.3 times that of `keys`.) The base loss of both is poor because a batch then holds only 8 files (question 3 of
+  the analyses file; plain training on such batches: 1.928 against 1.872 at 48k).
+- Across training steps, the batches with G = 8 hold 64 files, but a row keeps its file for 8 training steps, so a few
+  consecutive batches still hold few files. Its base loss is better than within a step (1.998 against 2.030) but still
+  far from plain (1.956 on the across-steps batches with mixed group sizes), and its step is less useful than within a
+  step (−0.078 against −0.099), about the same as across steps with mixed group sizes (−0.076).
 - **Halves is better than one writing window, even for the one-window step.** With G = 8, a group trains 4 × 4 = 16
   pairs of a writing and a reading window with halves, and 1 × 7 = 7 with one writing window, and halves learns a much
   more useful one-window step (−0.095 against −0.062). With mixed group sizes (−0.060 against −0.054) and across
-  training steps (−0.075 against −0.068) the same holds.
+  training steps (−0.076 against −0.068) the same holds.
   The number of trained pairs, $k(G-k)$ for $k$ writing windows, is largest for halves.
-- **Across training steps, the write/read split is as good as the two-pass objective**: −0.075 and −0.111 (1 and 4
-  windows) against −0.074 and −0.113, with a base loss only 0.005 worse than plain training on the same batches (1.961
-  against 1.956). The sequential version had a slightly more useful step (−0.078) but a 0.012 worse base loss, and it can
-  run away.
+- **Across training steps, the write/read split is as good as the two-pass objective**: −0.076 ± 0.003 and
+  −0.108 ± 0.004 (1 and 4 windows, 3 seeds) against −0.074 ± 0.003 and −0.113 ± 0.007, with a base loss about 0.01
+  worse than plain training on the same batches (1.968 ± 0.009 against 1.956, one plain seed). The sequential version had
+  about the same step (−0.078) and base loss (1.968, one seed), but it can run away.
 
 **At 48k steps** (on the 1B-token data, `--data_name pycode_tok_1b`, evaluated on the same report files):
 
@@ -249,12 +296,42 @@ What this shows:
 | plain, step sizes learned afterwards (plain_learnedeta_48k_s1) | 1.872 | −0.028 | −0.040 | −0.042 | 1.844 |
 | two-pass `keys` (keys_file_mixG_48k_s1) | 1.873 | −0.082 | −0.117 | −0.127 | 1.791 |
 | one pass, halves (onepass_halves_file_mixG_48k_s1) | 1.881 | −0.062 | −0.107 | −0.096 | 1.819 |
+| one pass, halves, all 6 MLPs (onepass_halves_file_mixG_allblocks_48k_s1) | 1.869 | −0.062 | −0.108 | −0.087 | 1.807 |
+| two-pass `keys`, all 6 MLPs (keys_file_mixG_allblocks_48k_s1) | 1.866 | −0.085 | −0.121 | −0.134 | 1.781 |
+| plain, G = 8 batches (plain_file_G8_48k_s1) | 1.928 | | | | |
+| two-pass `keys`, G = 8 (keys_file_G8_48k_s1) | 1.919 | −0.099 | −0.141 | −0.165 | 1.820 |
+| two-pass `exact`, G = 8 (exact_file_G8_48k_s1) | 1.935 | −0.104 | −0.151 | −0.166 | 1.831 |
+| one pass, halves, G = 8 (onepass_halves_file_G8_48k_s1) | 1.925 | −0.082 | −0.133 | −0.125 | 1.843 |
 
 With twice the steps, halves improves its step only a little (−0.059 to −0.062), while two-pass improves more (−0.074 to
-−0.082), so halves gets 75% of the two-pass benefit at 48k. Its base loss is 0.008 worse than plain at 48k (0.003 at
+−0.082), so halves gets 75% of the two-pass benefit at 48k (73% with all 6 MLPs, 83% of `keys` with G = 8). Its base loss is 0.008 worse than plain at 48k (0.003 at
 24k). At about equal compute (halves at 48k steps costs about 65k plain steps, two-pass at 24k about 82k), halves at 48k
 is far ahead in loss after the step (1.819 against 1.874), because of the base loss. (The 24k runs trained on the
 smaller `pycode_tok` data, so part of that base-loss difference is the data.)
+
+**A larger model** (768 × 12, 24k steps on the 1B-token data, top 3 MLPs plastic, mixed group sizes, one seed):
+
+| Objective (768 × 12) | Base loss | Δ_same, 1 window, ≤ 0.001 | 1 window, ≤ 0.005 | 4 windows, ≤ 0.001 | Loss after | Step time |
+|---|---|---|---|---|---|---|
+| plain, step sizes learned afterwards (w768_plain_learnedeta_s1) | 1.779 | −0.032 | −0.049 | −0.051 | 1.747 | 1 |
+| two-pass `keys` (w768_keys_file_mixG_s1) | 1.778 | −0.057 | −0.091 | −0.086 | 1.721 | 2.5 |
+| one pass, halves, attention form (w768_onepass_halves_attnform_file_mixG_s1) | 1.781 | −0.038 | −0.072 | −0.054 | 1.743 | 1.09 |
+
+At this size halves keeps only 67% of the two-pass benefit at Δ_unrel ≤ 0.001 (79% at ≤ 0.005), and at tight damage it
+is barely better than the plain model with learned step sizes. The validation losses at the end of training show why:
+at the trained step sizes, the step of halves damages unrelated text much more (unrelated loss 1.863 against 1.774
+without a step) than that of two-pass (1.784 against 1.772), while it helps related text about as much (1.599 and
+1.603). So halves learns large, unselective steps, and matched damage then allows only a fraction of them. The two-pass
+objective has the unrelated term, which trains against that damage. Halves has none: the earlier one-pass unrelated
+option (a step from the previous batch) diverged. The attention form can add it from the same batch, as two-pass does:
+with `--onepass_unrel p`, the reading windows of a fraction p of the groups read the step of another group of the same
+batch (a permutation of the groups' keys and values; checked in float64). At 384 × 6 it makes halves worse, the more
+the larger p: Δ_same (one window, ≤ 0.001) −0.060, −0.053 and −0.048 for p = 0, 0.25 and 0.5 (four windows: −0.082,
+−0.076, −0.071). So, as at the character level, the unrelated term does not make the step better at matched damage, and
+the larger damage at the trained step sizes only means that halves learns larger step sizes. What the runs do show is
+that the benefit grows with the share of windows that train with their own group's step. In halves that share is half
+the windows, against all of them in two-pass (the cross term). Runs pending: the reading windows' loss weighted 2 and 4
+times (`--onepass_w_read`) at 384 × 6, and halves with G = 8 at 768 × 12.
 
 **Several steps on the same window at deployment** (`multistep.py`, question 8 of the analyses file). The best Δ_same
 with up to 32 steps, against one step (one window, Δ_unrel ≤ 0.005): two-pass −0.112 → −0.136 (+21%), halves −0.097 →
@@ -296,7 +373,17 @@ Halves in the attention form (`inbatch/tests/onepass_timing_attention.sh`, same 
 2.1 in the attention form for the 384 × 6 model, 2.1 and 1.5 for the 768 × 12 model, against 1.35 and 1.15 for halves
 within a step in the attention form with G = 8. Across steps costs more because every row runs the read (the writing
 rows with zero values), every row's keys are padded to the longest, and the keys are copied into new buffers every step.
-With all linear weights plastic, the 768 × 12 model ran out of memory across steps (the kept keys of 84 matrices). With all linear weights plastic, the read of the
+With all linear weights plastic, the 768 × 12 model ran out of memory across steps (the kept keys of 84 matrices).
+
+With groups of 8 (`inbatch/tests/onepass_timing_G8.sh`, 64 × 256), times plain:
+
+| Model | halves, copies | halves, attention | all linear, copies | all linear, attention | two-pass `keys` | two-pass `keys`, all linear |
+|---|---|---|---|---|---|---|
+| 384 × 6 | 1.29 | 1.33 | 2.16 | 2.41 | 3.56 | 7.3 |
+| 768 × 12 | 1.21 | 1.16 | 2.33 | 2.15 | 2.55 | 9.1 |
+
+So with all linear weights plastic, halves costs a bit over twice plain training with either form, against about 9
+times for two-pass. With all linear weights plastic, the read of the
 earlier tokens costs about $1.5\, T_\text{earlier} / d$ times the layer's own matrix products (18 $d$ per token per
 earlier token, against 12 $d^2$ per token), which is about 1 for these models, and shrinks with the width. The copies
 form has the opposite trade-off (its cost grows with the number of groups, not with their tokens), so the cheaper form
