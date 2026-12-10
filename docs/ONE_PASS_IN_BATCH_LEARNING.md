@@ -352,9 +352,34 @@ So the unrelated term helps two-pass (−0.062 to −0.074) much more than it he
 clear. Two-pass's steps are made of more windows (G − 1 group-mates, and all G windows of the unrelated group, against
 G/2 in halves), and two-pass uses the `keys` gradient: through it, the unrelated windows' losses also train the windows
 that make the step, so the step itself can become more selective. With the first-order gradient of halves, the
-unrelated loss only trains the reading side. Pending: two-pass with the first-order gradient (firstorder_file_mixG_s1),
-halves with the unrelated pass and `--onepass_keys` (onepass_halves_attnform_keys_unrelpass_file_mixG_s1),
-`--onepass_unrel_pass` at 768 × 12, and two-pass without the unrelated term at 768 × 12 (w768_keys_file_mixG_nounrel_s1).
+unrelated loss only trains the reading side. Halves with the unrelated pass and `--onepass_keys` supports this: Δ_same
+−0.067 for one window and −0.104 for four, 91 and 92% of two-pass (plain halves: 81 and 73%). But its base loss is
+0.010 worse (1.961), so the loss after the step is the same as plain halves (1.894 against 1.891), at 1.5 times the
+cost. Two-pass with the first-order gradient (firstorder_file_mixG_s1) gets −0.066 and −0.100 (base loss 1.945), so in
+two-pass the `keys` gradient and the unrelated term each add about 0.01 to Δ_same:
+
+| Objective (384 × 6, mixed group sizes) | Base loss | Δ_same, 1 window, ≤ 0.001 | 4 windows, ≤ 0.001 | s/step (full runs) |
+|---|---|---|---|---|
+| plain | 1.950 | | | 0.027 |
+| two-pass, `keys`, with the unrelated term (T_M1_file, 3 seeds) | 1.948 | −0.074 | −0.113 | 0.121 |
+| two-pass, `keys`, without it | 1.952 | −0.062 | −0.086 | 0.062 |
+| two-pass, first-order, with it | 1.945 | −0.066 | −0.100 | 0.087 |
+| one pass, halves, first-order, attention form | 1.951 | −0.060 | −0.082 | 0.036 |
+| halves, first-order, unrelated pass | 1.956 | −0.062 | −0.089 | 0.046 |
+| halves, `--onepass_keys`, unrelated pass | 1.961 | −0.067 | −0.104 | 0.046 |
+| halves, `--onepass_keys` | 1.955 | −0.060 | −0.086 | 0.033 |
+| halves, `--onepass_keys`, half the groups read another group's step, reading loss × 2 (one pass) | 1.961 | −0.063 | −0.092 | 0.035 |
+| halves, `--onepass_keys`, a quarter of the groups read another group's step (one pass) | 1.956 | −0.060 | −0.087 | 0.037 |
+
+(Step times from the full runs, which ran on different GPUs and include some logging; the 60-step timing runs above
+are the cleaner comparison.)
+
+So the keys option alone does nothing for halves, and the unrelated term alone does little, but together they add
+about 0.007 for one window and 0.02 for four: the unrelated term helps once its gradient also reaches the windows that
+make the step. In one pass (the unrelated term replacing half of the reading groups), the gain is smaller (−0.063 and
+−0.092). In every variant that gains, the base loss is about 0.01 worse, so the loss after the step stays about the
+same as plain halves (1.89). Pending: the unrelated pass with and without keys at 768 × 12, and two-pass without the
+unrelated term at 768 × 12.
 
 With G = 8 at 768 × 12, halves's step doubles (−0.075 against −0.038) and is more useful than the two-pass step with
 mixed group sizes (−0.057), but the batches of 8 files cost 0.064 of base loss, so the loss after the step is worse.
