@@ -113,15 +113,16 @@ Answer (48k, validation loss at the end of training, the same fixed validation w
 |---|---|---|---|
 | random groups, size 1–8 | 64 | 1.8305 | 1.8309 |
 | same-file groups, size 1–8 | 30 on average | 1.8647 | 1.8630 |
-| same-file groups, size 8 | 8 | 1.9152 | 1.9080 |
+| same-file groups, size 8 | 8 | 1.9152 | 1.9080 (exact: 1.9239) |
 
 On the same batches, keys and plain end at the same loss (within 0.007). So the base-loss differences between runs come
 from the batches: the fewer different files in a batch, the worse the model. The in-batch objective with keys gradients
 costs nothing. The base loss on the report files says the same (plain against keys: 1.844 and 1.844 with random groups, 1.872 and
 1.873 with same-file groups of 1–8, 1.928 and 1.919 with same-file groups of 8).
 
-exact_file_G8_48k is still running. Against plain on the same batches it is 0.016 worse at steps 15000 and 30000
-(validation loss 2.0133 against 1.9974 at step 30000), so exact gradients may cost a little on their own.
+Exact gradients cost a little on their own: exact_file_G8_48k ends 0.009 above plain and 0.016 above keys on the same
+batches (validation loss), and 0.007 and 0.016 above them in base loss on the report files (1.935 against 1.928 and
+1.919). Most of exact's 0.085 gap at 24k was the groups of 8.
 
 Runs: a plain run for every data order (plain_48k, plain_random_mixG_48k, plain_file_G8_48k). Each in-batch run is
 compared with the plain run on the same batches:
@@ -132,7 +133,7 @@ compared with the plain run on the same batches:
 ### 4. Does the effect hold or grow with twice the training?
 
 Runs: plain_48k, keys_file_mixG_48k, keys_file_G8_48k, exact_file_G8_48k, keys_random_mixG_48k and the 48k controls,
-compared with the 24k runs. exact_file_G8_48k is still running.
+compared with the 24k runs. All done.
 
 So far (matched damage, n_A = 4, 48k runs 1 seed, 24k runs 3 seeds where available):
 
@@ -142,6 +143,8 @@ So far (matched damage, n_A = 4, 48k runs 1 seed, 24k runs 3 seeds where availab
 | plain, step size per matrix learned | −0.052 | −0.042 | 1.872 | 1.830 |
 | keys_file_mixG | −0.113 | −0.127 | 1.873 | 1.746 |
 | keys_file_G8 | (not run) | −0.165 | 1.919 | 1.754 |
+| exact_file_G8 | −0.165 | −0.166 | 1.935 | 1.769 |
+| keys_file_mixG_allblocks (all 6 MLPs) | (not run) | −0.134 | 1.866 | 1.732 |
 | keys_random_mixG (its own step sizes) | −0.013 | −0.007 | 1.844 | 1.837 |
 
 With twice the training, the plain model with learned step sizes gets a smaller benefit from the step (−0.052 to −0.042)
@@ -155,7 +158,9 @@ than the others: 16 in keys_file_mixG_48k (the next largest is 1.3) and 22 in ke
 Every token-level run so far used the top 3 blocks. The goal is to have this work when all weights take the step.
 
 Runs:
-- keys_file_mixG_allblocks_48k: running (it was preempted once and resumed from its checkpoint).
+- keys_file_mixG_allblocks_48k: done (it was preempted once and resumed from its checkpoint). −0.134 at matched damage,
+  n_A = 4 (−0.127 with the top 3 blocks), base loss 1.866 (plain on the same batches: 1.872). The lowest loss after the
+  step of all 48k runs (1.732). 2.2× the plain model with learned step sizes for the same 18 matrices (−0.062).
 - plain_learnedeta_allblocks_48k_s1: the plain 48k model with learned step sizes for all 6 blocks. Done: −0.062 at
   matched damage, n_A = 4 (−0.042 with the top 3 blocks).
 - eval_plain_48k_allblocks: the plain 48k model evaluated with all 6 blocks and one step size (written to
@@ -168,6 +173,11 @@ three gradient options push the weights in the same direction: toward larger inn
 windows of the same group. exact pushes exactly twice as hard as first_order, and keys 1.25–1.28 times as hard. The
 differences come from the step size itself and from higher-order terms. See section 8 of IN_BATCH_LEARNING.md. The
 base-loss part of this question is in question 3.
+
+At 48k on the same batches (same-file groups of 8), exact and keys give the same Δ_same at matched damage (−0.166 and
+−0.165 at n_A = 4, −0.203 and −0.202 at n_A = 16), while exact has a 0.016 higher base loss and takes twice as long per
+step. At 24k exact_file_G8 (−0.165) looked better than keys_file_mixG (−0.113), but keys with groups of 8 was not run at
+24k, and at 48k the groups of 8 alone explain that difference (keys: −0.127 with groups of 1–8, −0.165 with groups of 8).
 
 ### 7. Does it work when the attention projections take the step too?
 
