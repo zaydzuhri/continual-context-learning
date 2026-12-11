@@ -112,6 +112,28 @@ def composition(runs, configs, which='chosen'):
     return '\n'.join(lines)
 
 
+COMP_LEVELS = (0.002, 0.005, 0.01, 0.02)
+
+
+def comp_frontier(runs, configs, k):
+    # continual use at matched damage: chains of k files consolidated one after another; the best mean delta_same over
+    # all files of the chain (every position) at any step size whose unrelated damage after the chain is at most a level
+    lines = [f'| config (k={k}) | ' + ' | '.join(f'unrel after ≤ {l}' for l in COMP_LEVELS) + ' |', '|---|' + '---|' * len(COMP_LEVELS)]
+    for c in configs:
+        rs = [r for r in runs.values() if r['config'] == c and 'composition' in r['eval']]
+        if not rs:
+            continue
+        cells = []
+        for lev in COMP_LEVELS:
+            v = []
+            for r in rs:
+                ok = [d[str(k)] for d in r['eval']['composition'].values() if str(k) in d and d[str(k)]['unrel'] <= lev]
+                v.append(min(statistics.mean(d['same_by_steps_ago']) for d in ok) if ok else None)
+            cells.append(ms(v) if all(x is not None for x in v) else '')
+        lines.append(f'| {c} | ' + ' | '.join(cells) + ' |')
+    return '\n'.join(lines)
+
+
 def tradeoff(runs, configs, n='4'):
     # every setting: delta_same and delta_unrel on the report files (mean over seeds)
     out = []
@@ -196,5 +218,8 @@ if __name__ == '__main__':
             print(frontier(runs, configs, n, key))
     print('\n## Composition (report files, 4 write windows per file, chosen step size)\n')
     print(composition(runs, configs))
+    for k in (4, 16):
+        print(f'\n## Composition at matched damage: best mean Δ_same over a chain of {k} files, with the unrelated damage after the chain at most a level\n')
+        print(comp_frontier(runs, configs, k))
     print('\n## Every step size (report files)\n')
     print(tradeoff(runs, configs))

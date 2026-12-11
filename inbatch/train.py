@@ -16,15 +16,23 @@ import wandb
 from architecture.config import ModelConfig
 from .data import FileData, GroupSampler, StreamSampler
 from .model import InBatchLM, seq_losses
-from .objective import inbatch_loss, onepass_loss, stream_loss, stream_staleness, GRAD_MODES, FORMS
+from .objective import inbatch_loss, onepass_loss, stream_loss, stream_staleness, bucket_loss, GRAD_MODES, FORMS
 from .evaluate import run_all
 
 SCRATCH = os.environ.get('SCRATCH', '.')
 p = argparse.ArgumentParser()
 # the objective
-p.add_argument('--objective', default='inbatch', choices=['inbatch', 'plain', 'onepass'],
+p.add_argument('--objective', default='inbatch', choices=['inbatch', 'plain', 'onepass', 'bucket'],
                help='onepass: the windows of each group one after another, one forward and backward pass each '
-               '(objective.onepass_loss)')
+               '(objective.onepass_loss). bucket: in-batch learning across training steps with one bucket, the later '
+               'windows of every group read the summed step of all writers of the previous training step '
+               '(objective.bucket_loss)')
+p.add_argument('--write_frac', type=float, default=0.5, help='--objective bucket: the share of every group that writes '
+               '(the rest reads at the next training step; 0.5: halves)')
+p.add_argument('--unit_eta', action='store_true', help='--objective bucket: step sizes per output and input unit too (a '
+               'learned diagonal preconditioner on both sides of the step, the same at test time)')
+p.add_argument('--fast_plain', action='store_true', help='run the plastic blocks as plain compiled blocks when no step is '
+               'applied (always for --objective bucket; e.g. for plain training with plastic blocks)')
 p.add_argument('--group_by', default='file', choices=['file', 'random', 'package'])
 p.add_argument('--G_choices', default='1,2,4,8', help='group size, drawn every step')
 p.add_argument('--grad_mode', default='keys', choices=GRAD_MODES)
@@ -129,9 +137,14 @@ print(f'{args.data_name}: {len(fd.tokens):,} tokens, vocab {fd.vocab_size}, {len
 config = ModelConfig(vocab_size=fd.vocab_size, seq_len=args.seq_len, embed_size=args.embed_size, head_num=args.head_num,
                      layer_num=args.layer_num, hidden_mult=args.hidden_mult)
 model = InBatchLM(config, plastic_blocks=args.plastic_blocks, eta_init=args.eta_init,
-                  plastic_attention=args.plastic_attention).to(device)
-learn_eta = args.objective in ('inbatch', 'onepass') and not args.no_eta_learn
+                  plastic_attention=args.plastic_attention, unit_eta=args.unit_eta).to(device)
+learn_eta = args.objective in ('inbatch', 'onepass', 'bucket') and not args.no_eta_learn
+model.fast_plain = args.objective == 'bucket' or args.fast_plain
 model.log_eta.requires_grad_(learn_eta)
+if args.unit_eta:
+    assert args.objective == 'bucket', '--unit_eta: only the bucket objective trains the per-unit step sizes'
+    for q in list(model.log_eta_out) + list(model.log_eta_in):
+        q.requires_grad_(learn_eta)
 if args.init:
     state = torch.load(args.init, map_location=device)
     if args.train_eta_only:
@@ -150,9 +163,11 @@ with open(os.path.join(run_dir, 'config.json'), 'w') as f:
     json.dump({'args': vars(args), 'model': dataclasses.asdict(config)}, f, indent=1)
 
 # eta (log_eta) without weight decay: decay would pull it toward eta = 1
-groups = [] if args.train_eta_only else [{'params': [p for n, p in model.named_parameters() if n != 'log_eta']}]
+groups = [] if args.train_eta_only else [{'params': [p for n, p in model.named_parameters() if n != 'log_eta'
+                                                     and not n.startswith('log_eta_')]}]
 if learn_eta:
-    groups.append({'params': [model.log_eta], 'weight_decay': 0.0})
+    groups.append({'params': [model.log_eta] + (list(model.log_eta_out) + list(model.log_eta_in) if args.unit_eta else []),
+                   'weight_decay': 0.0})
 optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=(0.9, args.beta2))
 warmup_steps = args.steps // 10
 def lr_lambda(step):
@@ -198,6 +213,8 @@ wandb.init(project=args.wandb_project, name=re.sub(r'-\d+$', '', args.run_name),
 carry = {} # (onepass: the previous batch's steps, for --onepass_unrel)
 def objective(x, y, G, stats=False, write=None):
     # (the loss to backpropagate, terms). onepass backpropagates itself and returns the loss as a float
+    if args.objective == 'bucket':
+        return bucket_loss(model, x, y, G, carry, write_frac=args.write_frac)
     if args.objective == 'onepass' and args.stream: # (G: the rows whose window starts a group; write: see StreamSampler)
         return stream_loss(model, x, y, G, carry, keys=args.onepass_keys, p_unrel=args.onepass_unrel, p_drop=args.onepass_drop,
                            write=write if args.onepass_write is not None else None, form=args.onepass_form)
@@ -226,6 +243,7 @@ def val_terms():
 
 model.train()
 step_times = []
+train_peak = 0.0 # (GB, the peak memory of the training steps)
 hist, staleness = [], [] # (stream: the last batches, for --staleness_every)
 while step < args.steps:
     x, y, G, *rest = sampler.get() # (stream: also the write flags)
@@ -282,10 +300,13 @@ while step < args.steps:
     if stats:
         for (b, (_, m)), e in zip(((b, m) for b in model.plastic for m in model.matrices), model.eta().flatten().tolist()):
             log[f'eta/block{b}_{m.replace("_", "")}'] = e # (e.g. eta/block4_lin3, eta/block4_query)
-    if device.type == 'cuda':
-        log['perf/peak_mem_gb'] = torch.cuda.max_memory_allocated() / 1e9
+    if device.type == 'cuda': # (the peak of the training steps only: the peak is reset after every validation)
+        train_peak = max(train_peak, torch.cuda.max_memory_allocated() / 1e9)
+        log['perf/peak_mem_gb'] = train_peak
     if step % args.val_interval == 0 or step == args.steps - 1:
         v = val_terms()
+        if device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats()
         for k, val in v.items():
             log[f'val/{k}'] = val
         log['val/benefit'] = v['plain'] - v['cross']
@@ -300,7 +321,7 @@ while step < args.steps:
 torch.save(model.state_dict(), os.path.join(run_dir, 'model.pt'))
 results = {'args': vars(args), 'model': dataclasses.asdict(config), 'n_params': n_params, 'eta': model.eta().flatten().tolist(),
            'mean_step_time': sum(step_times[10:]) / (len(step_times) - 10) if len(step_times) > 10 else None,
-           'peak_mem_gb': torch.cuda.max_memory_allocated() / 1e9 if device.type == 'cuda' else None,
+           'peak_mem_gb': train_peak if device.type == 'cuda' else None, # (training steps only, not validation)
            'val': val_terms(), 'staleness': staleness}
 model.use_compiled = False # the evaluation: float32, eager (it uses many batch shapes)
 model.set_exact(False)

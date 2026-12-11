@@ -215,7 +215,8 @@ if __name__ == '__main__':
     fd = FileData(a.data_dir, a.data_name or saved['args'].get('data_name', 'pycode_files'))
     run_attention = saved['args'].get('plastic_attention', False)
     model = InBatchLM(ModelConfig(**saved['model']), plastic_blocks=a.plastic_blocks or saved['args']['plastic_blocks'],
-                      plastic_attention=a.plastic_attention or run_attention).to(device)
+                      plastic_attention=a.plastic_attention or run_attention,
+                      unit_eta=saved['args'].get('unit_eta', False)).to(device)
     state = torch.load(os.path.join(a.run_dir, 'model.pt'), map_location=device)
     if (a.plastic_blocks and a.plastic_blocks != saved['args']['plastic_blocks']) or (a.plastic_attention and not run_attention):
         assert saved['args']['objective'] == 'plain', 'other plastic matrices: only for plain models'

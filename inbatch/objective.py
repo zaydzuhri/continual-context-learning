@@ -451,6 +451,78 @@ def update_stats(U, D, Ws, eta, G, norm):
     return st
 
 
+def n_writers(G, frac):
+    # the writing windows of a group of G (the first ones; the rest read at the next training step): the share frac of
+    # the group, at least 1 and at most G - 1 (G = 1: 0, no step)
+    if G == 1:
+        return 0
+    return max(1, min(G - 1, round(G * frac)))
+
+
+def bucket_loss(model, x, y, G, state, write_frac=0.5):
+    """ in-batch learning across training steps with one bucket. every group of G windows of one file is split: its first
+    windows (the share write_frac) write at this training step, the rest are kept and read at the next one. the readers
+    run at w - eta A, A the summed gradient of all writers' own losses of the previous training step (first-order MAML
+    with the inner step on all of the previous batch's writers); the writers run at w and their gradient is the next A.
+    two plain passes: the plastic weights are moved in place for the readers' pass and restored for the writers' pass, so
+    both run through the compiled blocks (model.fast_plain) and the extra cost is A and a copy of the plastic weights.
+    with model.unit_eta the step is eta (a b^T) * A (per-unit step sizes), as in apply_step at test time.
+    state: a dict that keeps the queue of (readers x, y, A or None). backpropagates itself (the gradients are in .grad);
+    returns the loss as a float and the terms """
+    B, T = x.shape
+    q = state.setdefault('queue', [])
+    prev = q.pop(0) if q else None
+    if G == 1: # (one window per file: no step; the second half reads nothing at the next training step)
+        xw, yw, xn, yn = x[:B // 2], y[:B // 2], x[B // 2:], y[B // 2:]
+    else:
+        Kw, h = B // G, n_writers(G, write_frac)
+        xs, ys = x.view(Kw, G, T), y.view(Kw, G, T)
+        xw, yw = xs[:, :h].reshape(Kw * h, T), ys[:, :h].reshape(Kw * h, T)
+        xn, yn = xs[:, h:].reshape(-1, T), ys[:, h:].reshape(-1, T)
+    params = flat(model.plastic_weights())
+    Ws = [w.detach() for w in params] # (the same storage: in-place changes move the parameters)
+    eta = model.eta().detach().flatten()
+    vals, gr = {}, None
+    if prev is not None:
+        xr, yr, A = prev
+        if A is not None and model.unit_eta: # (per-unit step sizes, as in apply_step)
+            A = model._unit_read(A, [p.detach() for p in model.log_eta_out], [p.detach() for p in model.log_eta_in])
+        if A is not None: # move to the fast weights (and keep the slow ones to restore them exactly)
+            saved = state.setdefault('saved', [torch.empty_like(w) for w in Ws])
+            torch._foreach_copy_(saved, Ws)
+            torch._foreach_sub_(Ws, torch._foreach_mul(A, list(eta.unbind())))
+        lr = model.losses(model(xr, hidden=True), yr)
+        (lr.sum() / B).backward()
+        gr = [w.grad for w in params] # (the readers' gradient (at the fast weights), set aside for the writers' pass)
+        for w in params:
+            w.grad = None
+        if A is not None:
+            torch._foreach_copy_(Ws, saved)
+            # d loss / d log_eta = eta * d loss / d eta = -eta <A, g> (A here the step as read, per-unit scales in it)
+            if not model.unit_eta:
+                ge = -eta * torch.stack([torch.vdot(a.flatten(), g.flatten()) for a, g in zip(A, gr)])
+            else: # (and the per-unit step sizes' gradients)
+                ge, go, gi = model._unit_grads(A, gr, eta)
+                for par, d in zip(list(model.log_eta_out) + list(model.log_eta_in), go + gi):
+                    par.grad = d if par.grad is None else par.grad + d
+            lg = model.log_eta
+            lg.grad = ge.view_as(lg) if lg.grad is None else lg.grad + ge.view_as(lg)
+        vals['later' if A is not None else 'plain_later'] = lr.mean()
+        vals['sum'] = lr.sum()
+    lw = model.losses(model(xw, hidden=True), yw)
+    (lw.sum() / B).backward()
+    vals['first'] = lw.mean()
+    vals['sum'] = lw.sum() + vals.get('sum', 0.0)
+    # the gradient of the sum of the writers' own losses (no step after a batch with groups of 1)
+    newA = torch._foreach_mul([w.grad for w in params], float(B)) if G > 1 else None
+    if gr is not None:
+        for w, g in zip(params, gr):
+            w.grad.add_(g)
+    q.append((xn, yn, newA))
+    vals = dict(zip(vals, torch.stack([v.detach().to(eta.dtype) for v in vals.values()]).tolist())) # (one sync)
+    return vals.pop('sum') / B, vals
+
+
 def group_grads(model, x, y, n_per_group, norm='sum', W=None):
     """ the gradient of sum_j l_j (mean with norm='mean'), l_j the mean loss over the tokens of window j, for every group of
     n_per_group consecutive windows of x (e.g. one group per file), at the weights W (None: the model's own, else per group
@@ -462,7 +534,11 @@ def group_grads(model, x, y, n_per_group, norm='sum', W=None):
 
 
 def apply_step(model, S, eta, W=None):
-    # the weights after the step: W - eta S, per block, (n_groups, out, in) each. eta: (number of plastic matrices,)
+    # the weights after the step: W - eta S, per block, (n_groups, out, in) each. eta: (number of plastic matrices,).
+    # with model.unit_eta, the per-unit step sizes too: W - eta (a b^T) * S
+    U = model.unit_scales()
+    if U is not None:
+        S = [s * a.to(s.dtype)[:, None] * b.to(s.dtype) for s, (a, b) in zip(S, U)]
     cur = flat(W) if W is not None else flat(model.plastic_weights())
     return per_block([(w - eta[m] * g).detach() for m, (w, g) in enumerate(zip(cur, S))], len(model.matrices))
 

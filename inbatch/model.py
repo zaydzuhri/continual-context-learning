@@ -377,7 +377,7 @@ def block_full(block, x):
 
 
 class InBatchLM(LM):
-    def __init__(self, config, plastic_blocks=3, eta_init=0.1, plastic_attention=False):
+    def __init__(self, config, plastic_blocks=3, eta_init=0.1, plastic_attention=False, unit_eta=False):
         super().__init__(config, use_flex=False)
         assert config.window_size == config.seq_len, 'in-batch learning uses full attention'
         self.plastic = list(range(config.layer_num - plastic_blocks, config.layer_num))
@@ -389,6 +389,19 @@ class InBatchLM(LM):
         self.plastic_backends = None # the attention kernels of the plastic blocks (None: torch picks)
         self.exact = False
         self.fused_loss = False # losses() with the fused linear cross entropy
+        # fast_plain: when no step is applied (W None, no record), run the plastic blocks as plain compiled blocks with
+        # their own weights (the same numbers; objective.bucket_loss moves the weights in place)
+        self.fast_plain = False
+        # unit_eta: step sizes per unit too. the step of plastic matrix m is eta_m (a_m b_m^T) * S elementwise, a_m per
+        # output unit and b_m per input unit, positive and learned (log_eta_out, log_eta_in, from 1): per-parameter
+        # learning rates as in Meta-SGD (Li et al. 2017), factorized, i.e. a learned diagonal preconditioner on both
+        # sides of the step. fixed at test time, where the step is the same (objective.apply_step)
+        self.unit_eta = unit_eta
+        self._unit_read, self._unit_grads = unit_read, unit_grads # (compiled by compile_parts)
+        if unit_eta:
+            Ws = [w for ws in self.plastic_weights() for w in ws]
+            self.log_eta_out = nn.ParameterList([nn.Parameter(torch.zeros(w.shape[0])) for w in Ws])
+            self.log_eta_in = nn.ParameterList([nn.Parameter(torch.zeros(w.shape[1])) for w in Ws])
 
     def compile_parts(self, exact=False):
         # torch.compile the non-plastic blocks and the attention halves of the plastic blocks. the plastic matrices stay
@@ -405,6 +418,7 @@ class InBatchLM(LM):
         self._core = attention_core if exact else torch.compile(attention_core)
         self._losses = torch.compile(seq_losses) # (fuses the softmax over the vocabulary)
         _LCE['forward'], _LCE['backward'] = torch.compile(_lce_forward), torch.compile(_lce_backward)
+        self._unit_read, self._unit_grads = torch.compile(unit_read), torch.compile(unit_grads) # (fewer small kernels)
         self.use_compiled = True
         self.set_exact(exact)
 
@@ -426,6 +440,12 @@ class InBatchLM(LM):
 
     def eta(self):
         return self.log_eta.exp() # (plastic blocks, matrices per block)
+
+    def unit_scales(self):
+        # unit_eta: (a_m, b_m) per plastic matrix (in the order of flat(plastic_weights())); None without it
+        if not self.unit_eta:
+            return None
+        return [(o.exp(), i.exp()) for o, i in zip(self.log_eta_out, self.log_eta_in)]
 
     def plastic_weights(self):
         # the plastic matrices: [(the block's plastic matrices, in the order of self.matrices) per plastic block], (out, in) each
@@ -455,7 +475,7 @@ class InBatchLM(LM):
         rec = []
         for i in range(p0, len(self.blocks)):
             block = self.blocks[i]
-            if i in self.plastic:
+            if i in self.plastic and not (self.fast_plain and W is None and not record):
                 p = self.plastic.index(i)
                 ws = W[p] if W is not None else self.plastic_weights()[p]
                 Us, As = [], []
@@ -482,6 +502,21 @@ class InBatchLM(LM):
                 x = full(block, x)
         out = x if hidden else self.lm_head(x) # (hidden: the final hidden states, for losses())
         return (out, rec) if record else out
+
+
+def unit_read(A, outs, ins):
+    # per-unit step sizes (InBatchLM unit_eta): the step as read, A_ij a_i b_j, from log a and log b
+    return [x * o.exp()[:, None] * i.exp() for x, o, i in zip(A, outs, ins)]
+
+
+def unit_grads(R, G, eta):
+    # per-unit step sizes, first order, R the step as read and G the readers' gradient at the moved weights: d loss / d
+    # log eta_m = -eta_m sum_ij R_ij G_ij, d loss / d log a_i = -eta_m sum_j R_ij G_ij, d loss / d log b_j = -eta_m
+    # sum_i R_ij G_ij
+    P = [r * g for r, g in zip(R, G)]
+    rows = [p.sum(1) for p in P]
+    ge = -eta * torch.stack([r.sum() for r in rows])
+    return ge, [-eta[k] * r for k, r in enumerate(rows)], [-eta[k] * p.sum(0) for k, p in enumerate(P)]
 
 
 def seq_losses(logits, y):

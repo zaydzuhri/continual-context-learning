@@ -23,9 +23,9 @@ def check(name, err, tol):
         failures.append(name)
 
 
-def make_model(plastic_blocks, plastic_attention):
+def make_model(plastic_blocks, plastic_attention, unit_eta=False):
     cfg = ModelConfig(vocab_size=V, seq_len=T, embed_size=32, head_num=4, layer_num=2, hidden_mult=4)
-    m = InBatchLM(cfg, plastic_blocks=plastic_blocks, plastic_attention=plastic_attention)
+    m = InBatchLM(cfg, plastic_blocks=plastic_blocks, plastic_attention=plastic_attention, unit_eta=unit_eta)
     with torch.no_grad():
         m.log_eta.copy_(torch.log(torch.tensor(0.3)) + 0.3 * torch.randn_like(m.log_eta)) # different eta per matrix
     return m

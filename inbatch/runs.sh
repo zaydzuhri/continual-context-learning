@@ -202,3 +202,31 @@ onepass_halves_attnform_keys_file_mixG_s1 python -m inbatch.train --data_name py
 onepass_halves_attnform_keys_unrel0.25_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --seed 1 --group_by file --objective onepass --onepass_rounds 2 --onepass_form attention --onepass_keys --onepass_unrel 0.25
 onepass_halves_attnform_keys_unrel0.5_wread2_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --seed 1 --group_by file --objective onepass --onepass_rounds 2 --onepass_form attention --onepass_keys --onepass_unrel 0.5 --onepass_w_read 2
 w768_onepass_halves_attnform_keys_unrelpass_file_mixG_s1 python -m inbatch.train --data_name pycode_tok_1b --eval_data_name pycode_tok --embed_size 768 --head_num 12 --layer_num 12 --batch_size 64 --steps 24000 --seed 1 --group_by file --objective onepass --onepass_rounds 2 --onepass_form attention --onepass_keys --onepass_unrel_pass
+
+# 2026-12-10: in-batch learning across training steps (docs/ACROSS_STEPS_IN_BATCH_LEARNING.md). 384 x 6, all linear
+# weights plastic, mixed group sizes, 24k steps. only the runs of the kept method and its comparisons; every other run
+# of that day (and its code) is in $SCRATCH/continual-context-learning/archive/before_cleanup_2026-12-10
+#   SBATCH_OPTS="--gres=gpu:1 --constraint=40gb|80gb --time=2:00:00 --exclude=cn-k001"
+# two-pass keys without its plain term (the comparison; keys_file_mixG_allblocks_attn_s1 above is the one with it)
+all_keys_file_mixG_noplain_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --seed 1 --objective inbatch --w_plain 0
+# the plain model (T_M0_plain_s1 above) with learned step sizes for all 42 plastic matrices, the base weights fixed
+etaonly_all_plain_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --group_by file --plastic_blocks 6 --plastic_attention --init $SCRATCH/continual-context-learning/inbatch_runs/T_M0_plain_s1-12152351/model.pt --train_eta_only --objective inbatch --grad_mode first_order --eta_init 0.001 --lr 0.02 --steps 1000 --seed 1
+# the bucket objective: halves, a quarter writing, per-unit step sizes, both
+bucket_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --seed 1
+bucket_file_mixG_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --seed 2
+bucket_file_mixG_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --seed 3
+bucket_wfrac0.25_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --write_frac 0.25 --seed 1
+bucket_wfrac0.25_file_mixG_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --write_frac 0.25 --seed 2
+bucket_wfrac0.25_file_mixG_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --write_frac 0.25 --seed 3
+bucket_uniteta_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --seed 1
+bucket_uniteta_file_mixG_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --seed 2
+bucket_uniteta_file_mixG_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --seed 3
+bucket_uniteta_wfrac0.25_file_mixG_s1 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --write_frac 0.25 --seed 1
+bucket_uniteta_wfrac0.25_file_mixG_s2 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --write_frac 0.25 --seed 2
+bucket_uniteta_wfrac0.25_file_mixG_s3 python -m inbatch.train --data_name pycode_tok --embed_size 384 --head_num 6 --layer_num 6 --batch_size 64 --steps 24000 --group_by file --plastic_blocks 6 --plastic_attention --objective bucket --unit_eta --write_frac 0.25 --seed 3
+# stream evaluation with test-time decay of the fast weights (run dirs: <name>-<slurm job id>)
+#   python -m inbatch.stream_eval --run_dir $SCRATCH/continual-context-learning/inbatch_runs/<run> --decays 1,0.95,0.9,0.8,0.6
+# what the per-unit step sizes learn
+#   python -m inbatch.unit_scale_stats --run_dir $SCRATCH/continual-context-learning/inbatch_runs/<run>
+# step time and peak memory
+timing_384 bash inbatch/tests/timing.sh 384 6 6

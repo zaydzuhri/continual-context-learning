@@ -450,6 +450,21 @@ Results so far (full tables in [ONE_PASS_IN_BATCH_LEARNING.md](ONE_PASS_IN_BATCH
 - Larger model (768 wide, 12 layers, 24k steps on the 1B-token data): w768_plain_s1, w768_keys_file_mixG_s1 (two-pass),
   w768_onepass_halves_attnform_file_mixG_s1.
 
+### 10. Can in-batch learning work across training steps, at about the cost of plain training?
+
+Yes (2026-12-10; 384 × 6, all linear weights plastic, mixed group sizes, 24k steps). The method, the results and the
+comparison with two-pass `keys` and plain training are in
+[ACROSS_STEPS_IN_BATCH_LEARNING.md](ACROSS_STEPS_IN_BATCH_LEARNING.md). In short: the bucket objective (the later
+windows of every file read the summed step of all writing windows of the previous training step) with learned
+per-unit step sizes and a quarter of every group writing gets a loss after one plain SGD step of 1.831 (3 seeds),
+against 1.866 to 1.875 for two-pass `keys` (one seed each) and 1.906 for the plain model with learned step sizes, at
+1.17 times the step time of plain training (two-pass `keys`: 7.8 times). The full log of the day, with the ideas that
+did not help (pipelines with mixed reads, whitened / K-FAC / Adam steps, lookahead, centering, ReGLU, and more), is
+[archive/ACROSS_STEPS_LOG_2026-12-10.md](archive/ACROSS_STEPS_LOG_2026-12-10.md); their code is in the archive on
+$SCRATCH named there. One side note kept from that log: at evaluation only, a K-FAC step (the plain step
+preconditioned by the inverse covariances of the inputs and output gradients) gives 30 to 100% more gain at the same
+damage than the plain step, for every model; the user decided to keep the test-time step plain SGD.
+
 ## Ideas not run yet
 
 - Mixing random-group batches into same-file training, or larger batches, to get back the batch diversity, if question 3
